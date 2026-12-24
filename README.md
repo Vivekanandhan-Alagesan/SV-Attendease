@@ -6,7 +6,7 @@
 
   <p>Track Smart. Manage Easy. Stay Organized.</p>
 
-  <p># SV AttendEase – Personal Attendance & Leave Management System
+  <p># SV AttendEase – Personal Attendance & Leave Management System #
 
 SV AttendEase is a smart, user-friendly digital application designed to simplify personal attendance tracking and leave management. It provides a centralized platform to record daily attendance, manage different categories of leave, monitor leave balances, and calculate Loss of Pay (LOP) automatically. The application eliminates manual calculations, reduces errors, and helps users maintain accurate attendance and leave records efficiently.
 
