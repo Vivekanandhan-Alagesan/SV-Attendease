@@ -29,6 +29,7 @@ import type {
 } from '../shared/types';
 import { Button, EmptyState, Field, Input, Panel, Select } from './ui/Primitives';
 import { ManagedSelectField } from './ManagedSelectField';
+import { CoordinatorMultiSelect } from './CoordinatorMultiSelect';
 
 export function PendingApprovalsPanel({
   pendingUsers,
@@ -832,6 +833,12 @@ export function MemberProfileEditBox({
   const [department, setDepartment] = useState(member.department);
   const [designation, setDesignation] = useState(member.designation || '');
   const [coordinator, setCoordinator] = useState(member.coordinator || '');
+  const [coordinatorIds, setCoordinatorIds] = useState<number[]>(
+    member.coordinatorIds ??
+      coordinatorCatalog
+        .filter((c) => (member.coordinator || '').split(',').map((s) => s.trim().toLowerCase()).includes(c.name.trim().toLowerCase()))
+        .map((c) => c.id),
+  );
   const [mobileNumber, setMobileNumber] = useState(member.mobileNumber || '');
   const [officialEmail, setOfficialEmail] = useState(member.officialEmail || '');
   const [personalEmail, setPersonalEmail] = useState(member.personalEmail || '');
@@ -844,11 +851,17 @@ export function MemberProfileEditBox({
     setDepartment(member.department);
     setDesignation(member.designation || '');
     setCoordinator(member.coordinator || '');
+    setCoordinatorIds(
+      member.coordinatorIds ??
+        coordinatorCatalog
+          .filter((c) => (member.coordinator || '').split(',').map((s) => s.trim().toLowerCase()).includes(c.name.trim().toLowerCase()))
+          .map((c) => c.id),
+    );
     setMobileNumber(member.mobileNumber || '');
     setOfficialEmail(member.officialEmail || '');
     setPersonalEmail(member.personalEmail || '');
     setRole(member.role);
-  }, [member]);
+  }, [member, coordinatorCatalog]);
 
   if (!allowedEdit) return null;
 
@@ -881,7 +894,7 @@ export function MemberProfileEditBox({
           employeeId: employeeId.trim(),
           ...(canPickDept ? { department } : {}),
           designation,
-          ...(canEditCoord ? { coordinator } : {}),
+          ...(canEditCoord ? { coordinator, coordinatorIds } : {}),
           mobileNumber: mobileNumber.trim(),
           officialEmail: officialEmail.trim(),
           personalEmail: personalEmail.trim(),
@@ -945,20 +958,35 @@ export function MemberProfileEditBox({
           onChange={setDesignation}
           onCatalogChanged={onCatalogChanged || onSaved}
         />
-        <ManagedSelectField
-          label="Co-Ordinator"
-          value={coordinator}
-          options={coordOptions}
-          emptyLabel="Unassigned"
-          disabled={!canEditCoord}
-          canManage={canEditCoord && Boolean(department)}
-          endpoint="/api/org/coordinators"
-          catalogItems={deptCoords}
-          extraBody={{ department }}
-          placeholder="New co-ordinator name"
-          onChange={setCoordinator}
-          onCatalogChanged={onCatalogChanged || onSaved}
-        />
+        <div className="sm:col-span-2 lg:col-span-3">
+          <CoordinatorMultiSelect
+            label="Co-Ordinators (Multiple Choice)"
+            options={coordinatorCatalog}
+            selectedIds={coordinatorIds}
+            departmentFilter={canEditCoord ? (viewerRole === 'hod' ? viewerDepartment : '') : department}
+            disabled={!canEditCoord}
+            canAdd={canEditCoord && Boolean(department)}
+            addDepartmentDefault={viewerRole === 'hr' ? 'Office' : department}
+            onChange={(nextIds, snapshot) => {
+              setCoordinatorIds(nextIds);
+              setCoordinator(snapshot);
+            }}
+            onAddCoordinator={async ({ name, department: d }) => {
+              const res = await authFetch('/api/org/coordinators', {
+                method: 'POST',
+                body: JSON.stringify({ name, department: d }),
+              });
+              const json = await res.json().catch(() => ({}));
+              if (!res.ok) {
+                toast.error(json.error || 'Could not add co-ordinator');
+                return;
+              }
+              toast.success(`Added co-ordinator "${name}"`);
+              if (onCatalogChanged) await onCatalogChanged();
+              else await onSaved();
+            }}
+          />
+        </div>
         <Field label="Role">
           <Select
             disabled={!canEditRole}

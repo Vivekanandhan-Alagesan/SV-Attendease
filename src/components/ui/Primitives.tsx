@@ -3,7 +3,7 @@ import { X } from 'lucide-react';
 import { cn } from '../../lib/utils';
 
 interface ButtonProps extends React.ButtonHTMLAttributes<HTMLButtonElement> {
-  variant?: 'primary' | 'secondary' | 'ghost' | 'danger';
+  variant?: 'primary' | 'secondary' | 'outline' | 'ghost' | 'danger';
   size?: 'sm' | 'md' | 'lg';
 }
 
@@ -23,7 +23,7 @@ export function Button({
         size === 'lg' && 'px-5 py-2.5 text-sm min-h-[44px]',
         variant === 'primary' &&
           'bg-slate-900 text-white hover:bg-slate-800 dark:bg-blue-600 dark:text-white dark:hover:bg-blue-500',
-        variant === 'secondary' &&
+        (variant === 'secondary' || variant === 'outline') &&
           'bg-white text-slate-800 border border-slate-200 hover:bg-slate-50 dark:bg-slate-900 dark:text-slate-100 dark:border-slate-700 dark:hover:bg-slate-800',
         variant === 'ghost' &&
           'text-slate-600 hover:text-slate-900 hover:bg-slate-100 dark:text-slate-300 dark:hover:text-white dark:hover:bg-slate-800',
@@ -108,24 +108,29 @@ export function Panel({
   );
 }
 
+export const Card = Panel;
+
 export function SectionHeader({
   title,
   subtitle,
+  description,
   actions,
 }: {
   title: string;
   subtitle?: string;
+  description?: string;
   actions?: React.ReactNode;
 }) {
+  const text = subtitle ?? description;
   return (
     <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-3 mb-5">
       <div>
         <h2 className="text-lg font-semibold tracking-tight text-slate-900 dark:text-slate-100">
           {title}
         </h2>
-        {subtitle && (
+        {text && (
           <p className="text-xs sm:text-sm text-slate-500 dark:text-slate-400 mt-0.5">
-            {subtitle}
+            {text}
           </p>
         )}
       </div>

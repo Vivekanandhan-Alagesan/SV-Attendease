@@ -1,4 +1,5 @@
 import React, { useState } from 'react';
+import { getLeaveStatusBadgeClass, isLeaveEditableByStaff } from '../shared/workflow';
 import { formatDateShort, formatMonthLabel, formatNumber, formatPayCycleRange, getCycleDisplay } from '../lib/utils';
 import type { BootstrapPayload } from '../shared/types';
 import {
@@ -255,14 +256,16 @@ export function LeavesView({
                     <td className={`py-2.5 px-4 font-mono tabular-nums text-right ${lv.lopDays > 0 ? 'text-rose-600 dark:text-rose-400 font-semibold' : ''}`}>
                       {formatNumber(lv.lopDays)}
                     </td>
-                    <td className={`py-2.5 px-4 font-medium ${lv.status === 'Cancelled' ? 'text-slate-400' : 'text-emerald-700 dark:text-emerald-400'}`}>
-                      {lv.status}
+                    <td className="py-2.5 px-4">
+                      <span className={`inline-block rounded border px-2 py-0.5 text-[11px] font-semibold whitespace-nowrap ${getLeaveStatusBadgeClass(lv.status)}`}>
+                        {lv.status}
+                      </span>
                     </td>
                     <td className="py-2.5 px-4 text-slate-600 dark:text-slate-300 max-w-[200px] truncate">
                       {lv.reason}
                     </td>
                     <td className="py-2.5 px-4 text-right whitespace-nowrap">
-                      {lv.status === 'Approved' && (
+                      {(lv.status === 'Approved' || isLeaveEditableByStaff(lv.status)) && (
                         <>
                           <Button variant="ghost" size="sm" onClick={() => startEdit(lv)}>Edit</Button>
                           <Button variant="ghost" size="sm" onClick={() => setCancelTarget(lv.id)} className="text-rose-600 hover:text-rose-700">

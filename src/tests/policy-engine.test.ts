@@ -531,7 +531,7 @@ test('TEST 26: Admin privileges strictly exclude assigning or editing Admin/Mast
   assert.equal(canManageCatalogs('admin'), false);
   assert.equal(canManageGeofence('admin'), false);
   assert.equal(canChangeMemberDepartment('admin'), true);
-  assert.deepEqual(getAssignableRoles('admin'), ['hod', 'office_staff', 'employee']);
+  assert.deepEqual(getAssignableRoles('admin'), ['principal', 'hr', 'hod', 'office_staff', 'employee']);
 
   assert.equal(canEditMemberProfile(admin, { role: 'employee', department: 'CSE' }), true);
   assert.equal(canEditMemberProfile(admin, { role: 'office_staff', department: 'CSE' }), true);
@@ -598,8 +598,8 @@ test('TEST 28: Master controls catalogs, geofence, master/admin role assignment,
   assert.equal(canManageCatalogs('master'), true);
   assert.equal(canManageGeofence('master'), true);
   assert.equal(canChangeMemberDepartment('master'), true);
-  assert.deepEqual(getAssignableRoles('master'), ['master', 'admin', 'hod', 'office_staff', 'employee']);
-  assert.deepEqual(getApprovalAssignableRoles('master'), ['master', 'admin', 'hod', 'office_staff', 'employee']);
+  assert.deepEqual(getAssignableRoles('master'), ['master', 'sub_master', 'admin', 'principal', 'hr', 'hod', 'office_staff', 'employee']);
+  assert.deepEqual(getApprovalAssignableRoles('master'), ['master', 'sub_master', 'admin', 'principal', 'hr', 'hod', 'office_staff', 'employee']);
 
   assert.equal(canChangeMemberRole('master', 'employee', 'admin'), true);
   assert.equal(canChangeMemberRole('master', 'admin', 'hod'), true);

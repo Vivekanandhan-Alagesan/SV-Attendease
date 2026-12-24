@@ -1,3 +1,4 @@
+import { sql } from 'drizzle-orm';
 import {
   boolean,
   doublePrecision,
@@ -9,6 +10,27 @@ import {
   timestamp,
   uniqueIndex,
 } from 'drizzle-orm/pg-core';
+
+/**
+ * 0. Institutions
+ * Multi-institution registry managed strictly by Master.
+ */
+export const institutions = pgTable('institutions', {
+  id: serial('id').primaryKey(),
+  name: text('name').notNull().unique(),
+  code: text('code').notNull().unique(),
+  campusName: text('campus_name').notNull().default('Main Campus'),
+  campusLatitude: doublePrecision('campus_latitude'),
+  campusLongitude: doublePrecision('campus_longitude'),
+  geofenceRadiusMeters: integer('geofence_radius_meters').notNull().default(200),
+  geofenceMaxAccuracyMeters: integer('geofence_max_accuracy_meters').notNull().default(150),
+  geofenceHysteresisMeters: integer('geofence_hysteresis_meters').notNull().default(25),
+  geofenceEnabled: boolean('geofence_enabled').notNull().default(false),
+  timezone: text('timezone').notNull().default('Asia/Kolkata'),
+  isActive: boolean('is_active').notNull().default(true),
+  createdAt: timestamp('created_at').defaultNow().notNull(),
+  updatedAt: timestamp('updated_at').defaultNow().notNull(),
+});
 
 /**
  * 1. Users
@@ -27,12 +49,14 @@ export const users = pgTable('users', {
   mobileNumber: text('mobile_number').notNull().default(''),
   officialEmail: text('official_email').notNull().default(''),
   personalEmail: text('personal_email').notNull().default(''),
+  institutionId: integer('institution_id').references(() => institutions.id, { onDelete: 'set null' }),
   institutionName: text('institution_name')
     .notNull()
     .default('Vel Tech Multi Tech Dr Rangarajan Dr Sakunthala Engineering College (Autonomous)'),
   profileSubmitted: boolean('profile_submitted').notNull().default(false),
   profileSubmittedAt: timestamp('profile_submitted_at'),
-  role: text('role').notNull().default('employee'), // 'master' | 'admin' | 'hod' | 'office_staff' | 'employee'
+  role: text('role').notNull().default('employee'), // 'master' | 'sub_master' | 'admin' | 'principal' | 'hr' | 'hod' | 'office_staff' | 'employee'
+  isSubMasterActive: boolean('is_sub_master_active').notNull().default(false),
   approvalStatus: text('approval_status').notNull().default('pending'), // 'pending' | 'approved' | 'rejected'
   approvedByUserId: integer('approved_by_user_id'),
   approvedByName: text('approved_by_name'),
@@ -47,6 +71,7 @@ export const users = pgTable('users', {
  */
 export const departments = pgTable('departments', {
   id: serial('id').primaryKey(),
+  institutionId: integer('institution_id').references(() => institutions.id, { onDelete: 'set null' }),
   name: text('name').notNull().unique(),
   description: text('description').notNull().default(''),
   isActive: boolean('is_active').notNull().default(true),
@@ -59,6 +84,7 @@ export const departments = pgTable('departments', {
  */
 export const designations = pgTable('designations', {
   id: serial('id').primaryKey(),
+  institutionId: integer('institution_id').references(() => institutions.id, { onDelete: 'set null' }),
   name: text('name').notNull().unique(),
   description: text('description').notNull().default(''),
   isActive: boolean('is_active').notNull().default(true),
@@ -67,14 +93,18 @@ export const designations = pgTable('designations', {
 });
 
 /**
- * 1d. Co-Ordinators catalog (managed by HoDs for their department, Admin, and Master)
+ * 1d. Co-Ordinators catalog (managed by HoDs for their department, HR for Office, Admin, Sub Master, and Master)
  */
 export const coordinators = pgTable(
   'coordinators',
   {
     id: serial('id').primaryKey(),
+    institutionId: integer('institution_id').references(() => institutions.id, { onDelete: 'set null' }),
     name: text('name').notNull(),
     department: text('department').notNull(),
+    scope: text('scope').notNull().default('department'), // 'department' | 'institution' | 'global' | 'office_only'
+    createdByUserId: integer('created_by_user_id'),
+    createdByRole: text('created_by_role'),
     description: text('description').notNull().default(''),
     isActive: boolean('is_active').notNull().default(true),
     createdAt: timestamp('created_at').defaultNow().notNull(),
@@ -208,7 +238,23 @@ export const leaveApplications = pgTable('leave_applications', {
   chargedDays: doublePrecision('charged_days').notNull().default(0), // days charged to balance
   lopDays: doublePrecision('lop_days').notNull().default(0), // excess days classified as LOP
   reason: text('reason').notNull(),
-  status: text('status').notNull().default('Approved'), // Approved | Cancelled
+  status: text('status').notNull().default('Approved'), // Two-level statuses + legacy 'Approved' | 'Cancelled'
+  institutionId: integer('institution_id').references(() => institutions.id, { onDelete: 'set null' }),
+  department: text('department').notNull().default(''),
+  hodDecisionBy: integer('hod_decision_by'),
+  hodDecisionAt: timestamp('hod_decision_at'),
+  hodRemarks: text('hod_remarks').notNull().default(''),
+  hodMeetingCompleted: boolean('hod_meeting_completed').notNull().default(false),
+  hodMeetingAt: timestamp('hod_meeting_at'),
+  principalDecisionBy: integer('principal_decision_by'),
+  principalDecisionAt: timestamp('principal_decision_at'),
+  principalRemarks: text('principal_remarks').notNull().default(''),
+  principalMeetingCompleted: boolean('principal_meeting_completed').notNull().default(false),
+  principalMeetingAt: timestamp('principal_meeting_at'),
+  revokedByUserId: integer('revoked_by_user_id'),
+  revokedAt: timestamp('revoked_at'),
+  revocationReason: text('revocation_reason').notNull().default(''),
+  revocationRestored: boolean('revocation_restored').notNull().default(false),
   createdAt: timestamp('created_at').defaultNow().notNull(),
   updatedAt: timestamp('updated_at').defaultNow().notNull(),
 });
@@ -398,11 +444,265 @@ export const auditLogs = pgTable('audit_logs', {
   userId: integer('user_id')
     .references(() => users.id, { onDelete: 'cascade' })
     .notNull(),
-  entityType: text('entity_type').notNull(), // ATTENDANCE | LEAVE | OD | COMP_OFF | HOLIDAY | SETTINGS | CYCLE
+  actorUserId: integer('actor_user_id'),
+  actorRole: text('actor_role'),
+  institutionId: integer('institution_id').references(() => institutions.id, { onDelete: 'set null' }),
+  department: text('department').notNull().default(''),
+  entityType: text('entity_type').notNull(), // ATTENDANCE | LEAVE | PERMISSION | GEOFENCE | INSTITUTION | SUB_MASTER | COORDINATOR | VISIBILITY | OD | COMP_OFF | HOLIDAY | SETTINGS | CYCLE
   entityId: text('entity_id').notNull(),
-  action: text('action').notNull(), // CREATE | UPDATE | DELETE | STATUS_CHANGE | RECALCULATE | CANCEL
+  action: text('action').notNull(), // CREATE | UPDATE | DELETE | STATUS_CHANGE | RECALCULATE | CANCEL | REVOKE | HOLD | APPROVE | REJECT | ASSIGN
   summary: text('summary').notNull(),
+  remarks: text('remarks').notNull().default(''),
   previousState: jsonb('previous_state'),
   newState: jsonb('new_state'),
+  createdAt: timestamp('created_at').defaultNow().notNull(),
+});
+
+/**
+ * 14. InstitutionSubMasters
+ * Enforces EXACTLY ONE active Sub Master per institution via PostgreSQL partial unique index.
+ */
+export const institutionSubMasters = pgTable(
+  'institution_sub_masters',
+  {
+    id: serial('id').primaryKey(),
+    institutionId: integer('institution_id')
+      .references(() => institutions.id, { onDelete: 'cascade' })
+      .notNull(),
+    userId: integer('user_id')
+      .references(() => users.id, { onDelete: 'cascade' })
+      .notNull(),
+    isActive: boolean('is_active').notNull().default(true),
+    assignedByUserId: integer('assigned_by_user_id'),
+    assignedAt: timestamp('assigned_at').defaultNow().notNull(),
+    deactivatedAt: timestamp('deactivated_at'),
+    createdAt: timestamp('created_at').defaultNow().notNull(),
+    updatedAt: timestamp('updated_at').defaultNow().notNull(),
+  },
+  (table) => [
+    uniqueIndex('one_active_sub_master_per_institution_idx')
+      .on(table.institutionId)
+      .where(sql`${table.isActive} = true`),
+  ],
+);
+
+/**
+ * 15. UserCoordinators
+ * Relational join table for checkbox multi-select Coordinator assignments.
+ */
+export const userCoordinators = pgTable(
+  'user_coordinators',
+  {
+    id: serial('id').primaryKey(),
+    userId: integer('user_id')
+      .references(() => users.id, { onDelete: 'cascade' })
+      .notNull(),
+    coordinatorId: integer('coordinator_id')
+      .references(() => coordinators.id, { onDelete: 'cascade' })
+      .notNull(),
+    isActive: boolean('is_active').notNull().default(true),
+    assignedByUserId: integer('assigned_by_user_id'),
+    createdAt: timestamp('created_at').defaultNow().notNull(),
+  },
+  (table) => [uniqueIndex('user_coordinator_unique_idx').on(table.userId, table.coordinatorId)],
+);
+
+/**
+ * 16. CoordinatorVisibility
+ * Controls which coordinators are visible to each department's HoD.
+ */
+export const coordinatorVisibility = pgTable(
+  'coordinator_visibility',
+  {
+    id: serial('id').primaryKey(),
+    institutionId: integer('institution_id').references(() => institutions.id, { onDelete: 'cascade' }),
+    coordinatorId: integer('coordinator_id')
+      .references(() => coordinators.id, { onDelete: 'cascade' })
+      .notNull(),
+    departmentName: text('department_name').notNull(),
+    isVisible: boolean('is_visible').notNull().default(true),
+    updatedByUserId: integer('updated_by_user_id'),
+    updatedAt: timestamp('updated_at').defaultNow().notNull(),
+  },
+  (table) => [
+    uniqueIndex('coordinator_visibility_dept_idx').on(table.coordinatorId, table.departmentName),
+  ],
+);
+
+/**
+ * 17. DesignationVisibility
+ * Controls which designations are visible to each department's HoD.
+ */
+export const designationVisibility = pgTable(
+  'designation_visibility',
+  {
+    id: serial('id').primaryKey(),
+    institutionId: integer('institution_id').references(() => institutions.id, { onDelete: 'cascade' }),
+    designationId: integer('designation_id')
+      .references(() => designations.id, { onDelete: 'cascade' })
+      .notNull(),
+    departmentName: text('department_name').notNull(),
+    isVisible: boolean('is_visible').notNull().default(true),
+    updatedByUserId: integer('updated_by_user_id'),
+    updatedAt: timestamp('updated_at').defaultNow().notNull(),
+  },
+  (table) => [
+    uniqueIndex('designation_visibility_dept_idx').on(table.designationId, table.departmentName),
+  ],
+);
+
+/**
+ * 18. GeofenceEvents
+ * Chronological ENTER / EXIT / RE_ENTER / AUTO_PUNCH_OUT / MANUAL_CORRECTION event log.
+ */
+export const geofenceEvents = pgTable(
+  'geofence_events',
+  {
+    id: serial('id').primaryKey(),
+    userId: integer('user_id')
+      .references(() => users.id, { onDelete: 'cascade' })
+      .notNull(),
+    institutionId: integer('institution_id').references(() => institutions.id, { onDelete: 'set null' }),
+    department: text('department').notNull().default(''),
+    date: text('date').notNull(), // YYYY-MM-DD in IST
+    eventType: text('event_type').notNull(), // ENTER | EXIT | RE_ENTER | AUTO_PUNCH_OUT | MANUAL_CORRECTION
+    eventTimestamp: timestamp('event_timestamp').notNull(),
+    latitude: doublePrecision('latitude'),
+    longitude: doublePrecision('longitude'),
+    accuracyM: doublePrecision('accuracy_m'),
+    distanceM: doublePrecision('distance_m'),
+    source: text('source').notNull().default('AUTO_GPS'), // AUTO_GPS | MANUAL | ADMIN_CORRECTION
+    status: text('status').notNull().default('RECORDED'), // RECORDED | PENDING_EXIT | RECONCILED | IGNORED_DUPLICATE | LOW_ACCURACY
+    reconciledAt: timestamp('reconciled_at'),
+    reason: text('reason').notNull().default(''),
+    clientEventId: text('client_event_id'), // idempotency key for offline queue sync
+    createdAt: timestamp('created_at').defaultNow().notNull(),
+  },
+  (table) => [
+    uniqueIndex('geofence_client_event_unique_idx')
+      .on(table.clientEventId)
+      .where(sql`${table.clientEventId} IS NOT NULL`),
+  ],
+);
+
+/**
+ * 19. DailyPermissionSummaries
+ * Daily cumulative permission usage within 08:15–15:25 IST and classification.
+ */
+export const dailyPermissionSummaries = pgTable(
+  'daily_permission_summaries',
+  {
+    id: serial('id').primaryKey(),
+    userId: integer('user_id')
+      .references(() => users.id, { onDelete: 'cascade' })
+      .notNull(),
+    institutionId: integer('institution_id').references(() => institutions.id, { onDelete: 'set null' }),
+    date: text('date').notNull(), // YYYY-MM-DD in IST
+    entitlementMinutes: integer('entitlement_minutes').notNull().default(120),
+    totalExitMinutes: integer('total_exit_minutes').notNull().default(0),
+    specialExemptMinutes: integer('special_exempt_minutes').notNull().default(0),
+    ordinaryConsumedMinutes: integer('ordinary_consumed_minutes').notNull().default(0),
+    remainingMinutes: integer('remaining_minutes').notNull().default(120),
+    exitCount: integer('exit_count').notNull().default(0),
+    returnCount: integer('return_count').notNull().default(0),
+    classification: text('classification').notNull().default('Normal'), // Normal | Half-Day Leave | Full-Day Leave
+    hasPendingExit: boolean('has_pending_exit').notNull().default(false),
+    hasPendingRequest: boolean('has_pending_request').notNull().default(false),
+    autoPunchOutAt: timestamp('auto_punch_out_at'),
+    reconciledAt: timestamp('reconciled_at'),
+    reconcileReason: text('reconcile_reason').notNull().default(''),
+    updatedAt: timestamp('updated_at').defaultNow().notNull(),
+  },
+  (table) => [uniqueIndex('daily_perm_summary_user_date_idx').on(table.userId, table.date)],
+);
+
+/**
+ * 20. PermissionApplications
+ * Ordinary and Special Permission requests routed to department HoD.
+ */
+export const permissionApplications = pgTable('permission_applications', {
+  id: serial('id').primaryKey(),
+  userId: integer('user_id')
+    .references(() => users.id, { onDelete: 'cascade' })
+    .notNull(),
+  institutionId: integer('institution_id').references(() => institutions.id, { onDelete: 'set null' }),
+  department: text('department').notNull().default(''),
+  date: text('date').notNull(), // YYYY-MM-DD in IST
+  permissionType: text('permission_type').notNull().default('ORDINARY'), // ORDINARY | SPECIAL
+  expectedExitTime: text('expected_exit_time').notNull(), // HH:mm
+  expectedReturnTime: text('expected_return_time').notNull(), // HH:mm
+  category: text('category').notNull().default('General'), // College work | Placement | University work | Exam duties | Official meetings | Other
+  description: text('description').notNull().default(''),
+  proofFileName: text('proof_file_name'),
+  proofMimeType: text('proof_mime_type'),
+  proofBase64: text('proof_base64'),
+  status: text('status').notNull().default('PENDING'), // PENDING | GRANTED | REJECTED | SPECIAL_APPROVED
+  approvedMinutes: integer('approved_minutes').notNull().default(0),
+  varianceMinutes: integer('variance_minutes').notNull().default(0),
+  reviewedByUserId: integer('reviewed_by_user_id'),
+  reviewedByRole: text('reviewed_by_role'),
+  reviewedAt: timestamp('reviewed_at'),
+  remarks: text('remarks').notNull().default(''),
+  createdAt: timestamp('created_at').defaultNow().notNull(),
+  updatedAt: timestamp('updated_at').defaultNow().notNull(),
+});
+
+/**
+ * 21. LeaveApprovalHistory
+ * Immutable timeline of every HoD and Principal action on a leave application.
+ */
+export const leaveApprovalHistory = pgTable('leave_approval_history', {
+  id: serial('id').primaryKey(),
+  leaveId: integer('leave_id')
+    .references(() => leaveApplications.id, { onDelete: 'cascade' })
+    .notNull(),
+  actorUserId: integer('actor_user_id'),
+  actorRole: text('actor_role').notNull(),
+  fromStatus: text('from_status').notNull(),
+  toStatus: text('to_status').notNull(),
+  action: text('action').notNull(),
+  remarks: text('remarks').notNull().default(''),
+  meetingCompleted: boolean('meeting_completed').notNull().default(false),
+  createdAt: timestamp('created_at').defaultNow().notNull(),
+});
+
+/**
+ * 22. LeaveRevocationHistory
+ * Unique leave_id ensures Principal revocation restores leave balance AT MOST ONCE.
+ */
+export const leaveRevocationHistory = pgTable(
+  'leave_revocation_history',
+  {
+    id: serial('id').primaryKey(),
+    leaveId: integer('leave_id')
+      .references(() => leaveApplications.id, { onDelete: 'cascade' })
+      .notNull(),
+    revokedByUserId: integer('revoked_by_user_id'),
+    revokedByRole: text('revoked_by_role').notNull(),
+    reason: text('reason').notNull(),
+    restoredDays: doublePrecision('restored_days').notNull().default(0),
+    restoredLopDays: doublePrecision('restored_lop_days').notNull().default(0),
+    createdAt: timestamp('created_at').defaultNow().notNull(),
+  },
+  (table) => [uniqueIndex('leave_revocation_unique_leave_idx').on(table.leaveId)],
+);
+
+/**
+ * 23. NotificationRecords
+ * Scoped in-app notifications for all attendance, permission, and leave workflow events.
+ */
+export const notificationRecords = pgTable('notification_records', {
+  id: serial('id').primaryKey(),
+  recipientUserId: integer('recipient_user_id')
+    .references(() => users.id, { onDelete: 'cascade' })
+    .notNull(),
+  institutionId: integer('institution_id').references(() => institutions.id, { onDelete: 'set null' }),
+  department: text('department').notNull().default(''),
+  eventType: text('event_type').notNull(),
+  title: text('title').notNull(),
+  message: text('message').notNull(),
+  relatedEntityType: text('related_entity_type').notNull().default(''),
+  relatedEntityId: text('related_entity_id').notNull().default(''),
+  isRead: boolean('is_read').notNull().default(false),
   createdAt: timestamp('created_at').defaultNow().notNull(),
 });

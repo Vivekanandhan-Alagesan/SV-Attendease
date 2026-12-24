@@ -1,4 +1,5 @@
 import dayjs from 'dayjs';
+import { isLeaveApprovedStatus } from '../shared/workflow.ts';
 import type {
   CampusGeofenceConfigDTO,
   HolidayDTO,
@@ -436,7 +437,7 @@ export function validateConsecutiveLeaveRule(
   // Build map: workingDate -> set of leave types ('EL' | 'CL') already approved on that date
   const occupiedByDate = new Map<string, Set<'EL' | 'CL'>>();
   for (const lv of existingLeaves) {
-    if (lv.status !== 'Approved') continue;
+    if (!isLeaveApprovedStatus(lv.status)) continue;
     if (candidate.id !== undefined && lv.id === candidate.id) continue;
     if (lv.leaveType !== 'EL' && lv.leaveType !== 'CL') continue;
 
@@ -764,7 +765,7 @@ export function calculateUserLedger(params: {
   const allRelevantDates = new Set<string>();
   for (const a of attendance) allRelevantDates.add(a.date);
   for (const lv of leaves) {
-    if (lv.status !== 'Approved') continue;
+    if (!isLeaveApprovedStatus(lv.status)) continue;
     for (const d of getWorkingDatesInRange(lv.startDate, lv.endDate, settings, holidayMap)) {
       allRelevantDates.add(d);
     }
@@ -774,7 +775,7 @@ export function calculateUserLedger(params: {
   // Index approved leaves by working date
   const leaveByDate = new Map<string, SimLeave[]>();
   const activeLeaves = leaves
-    .filter((l) => l.status === 'Approved')
+    .filter((l) => isLeaveApprovedStatus(l.status))
     .sort((a, b) => a.startDate.localeCompare(b.startDate) || a.id - b.id);
 
   for (const lv of activeLeaves) {

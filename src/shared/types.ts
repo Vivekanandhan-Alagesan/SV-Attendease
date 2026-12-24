@@ -3,10 +3,52 @@ import type { ApprovalStatus, UserRole } from './rbac.ts';
 export const DEFAULT_INSTITUTION_NAME =
   'Vel Tech Multi Tech Dr Rangarajan Dr Sakunthala Engineering College (Autonomous)';
 
+export interface InstitutionDTO {
+  id: number;
+  name: string;
+  code: string;
+  campusName: string;
+  campusLatitude: number | null;
+  campusLongitude: number | null;
+  geofenceRadiusMeters: number;
+  geofenceMaxAccuracyMeters: number;
+  geofenceHysteresisMeters: number;
+  geofenceEnabled: boolean;
+  timezone: string;
+  isActive: boolean;
+  activeSubMaster?: {
+    assignmentId: number;
+    userId: number;
+    displayName: string;
+    email: string;
+    employeeId: string;
+    assignedAt: string;
+  } | null;
+  memberCount?: number;
+  departmentCount?: number;
+  createdAt?: string;
+  updatedAt?: string;
+}
+
+export interface SubMasterAssignmentDTO {
+  id: number;
+  institutionId: number;
+  institutionName: string;
+  userId: number;
+  displayName: string;
+  email: string;
+  employeeId: string;
+  isActive: boolean;
+  assignedByUserId: number | null;
+  assignedAt: string;
+  deactivatedAt: string | null;
+}
+
 export interface OrgCatalogItemDTO {
   id: number;
   name: string;
   description: string;
+  institutionId?: number | null;
   isActive: boolean;
   memberCount?: number;
 }
@@ -16,8 +58,19 @@ export interface CoordinatorCatalogItemDTO {
   name: string;
   department: string;
   description: string;
+  scope?: 'department' | 'institution' | 'global' | 'office_only' | string;
+  institutionId?: number | null;
+  createdByRole?: string | null;
   isActive: boolean;
   memberCount?: number;
+}
+
+export interface UserCoordinatorDTO {
+  id: number;
+  name: string;
+  department: string;
+  scope?: string;
+  isActive: boolean;
 }
 
 export interface PendingUserDTO {
@@ -29,9 +82,12 @@ export interface PendingUserDTO {
   department: string;
   designation: string;
   coordinator: string;
+  coordinatorIds?: number[];
+  coordinators?: UserCoordinatorDTO[];
   mobileNumber: string;
   officialEmail: string;
   personalEmail: string;
+  institutionId?: number | null;
   institutionName: string;
   profileSubmitted: boolean;
   approvalStatus: ApprovalStatus;
@@ -48,9 +104,12 @@ export interface AuthStatusPayload {
   department: string;
   designation: string;
   coordinator: string;
+  coordinatorIds?: number[];
+  coordinators?: UserCoordinatorDTO[];
   mobileNumber: string;
   officialEmail: string;
   personalEmail: string;
+  institutionId?: number | null;
   institutionName: string;
   profileSubmitted: boolean;
   profileSubmittedAt: string | null;
@@ -58,16 +117,19 @@ export interface AuthStatusPayload {
   approvalStatus: ApprovalStatus;
   departments: OrgCatalogItemDTO[];
   designations: OrgCatalogItemDTO[];
+  institutions?: InstitutionDTO[];
 }
 
 export interface PolicySettingsDTO {
   id?: number;
   institutionName: string;
+  institutionId?: number | null;
   employeeName: string;
   employeeId: string;
   department?: string;
   designation?: string;
   coordinator?: string;
+  coordinatorIds?: number[];
   mobileNumber?: string;
   officialEmail?: string;
   personalEmail?: string;
@@ -101,6 +163,7 @@ export interface PolicySettingsDTO {
   campusLongitude: number | null;
   geofenceRadiusMeters: number;
   geofenceMaxAccuracyMeters: number;
+  geofenceHysteresisMeters?: number;
 }
 
 export interface PunchLocationInput {
@@ -110,12 +173,142 @@ export interface PunchLocationInput {
 }
 
 export interface CampusGeofenceConfigDTO {
+  institutionId?: number | null;
+  institutionName?: string;
   geofenceEnabled: boolean;
   campusName: string;
   campusLatitude: number | null;
   campusLongitude: number | null;
   geofenceRadiusMeters: number;
   geofenceMaxAccuracyMeters: number;
+  geofenceHysteresisMeters?: number;
+  timezone?: string;
+}
+
+export interface GeofenceEventDTO {
+  id: number;
+  userId: number;
+  memberName?: string;
+  employeeId?: string;
+  institutionId: number | null;
+  department: string;
+  date: string;
+  eventType: 'ENTER' | 'EXIT' | 'RE_ENTER' | 'AUTO_PUNCH_OUT' | 'MANUAL_CORRECTION' | string;
+  eventTimestamp: string;
+  eventTimeIst: string;
+  latitude: number | null;
+  longitude: number | null;
+  accuracyM: number | null;
+  distanceM: number | null;
+  source: string;
+  status: string;
+  reconciledAt: string | null;
+  reason: string;
+  clientEventId: string | null;
+  createdAt: string;
+}
+
+export interface DailyPermissionSummaryDTO {
+  date: string;
+  entitlementMinutes: number;
+  totalExitMinutes: number;
+  specialExemptMinutes: number;
+  ordinaryConsumedMinutes: number;
+  remainingMinutes: number;
+  exitCount: number;
+  returnCount: number;
+  classification: 'Normal' | 'Half-Day Leave' | 'Full-Day Leave' | string;
+  hasPendingExit: boolean;
+  hasPendingRequest: boolean;
+  autoPunchOutAt: string | null;
+  reconciledAt: string | null;
+  reconcileReason: string;
+  windowStart: string;
+  windowEnd: string;
+}
+
+export interface PermissionApplicationDTO {
+  id: number;
+  userId: number;
+  memberName?: string;
+  employeeId?: string;
+  institutionId: number | null;
+  department: string;
+  date: string;
+  permissionType: 'ORDINARY' | 'SPECIAL' | string;
+  expectedExitTime: string;
+  expectedReturnTime: string;
+  category: string;
+  description: string;
+  proofFileName: string | null;
+  proofMimeType: string | null;
+  hasProof: boolean;
+  status: 'PENDING' | 'GRANTED' | 'REJECTED' | 'SPECIAL_APPROVED' | string;
+  approvedMinutes: number;
+  varianceMinutes: number;
+  reviewedByUserId: number | null;
+  reviewedByName?: string | null;
+  reviewedByRole: string | null;
+  reviewedAt: string | null;
+  remarks: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface LeaveApprovalHistoryDTO {
+  id: number;
+  leaveId: number;
+  actorUserId: number | null;
+  actorName?: string;
+  actorRole: string;
+  fromStatus: string;
+  toStatus: string;
+  action: string;
+  remarks: string;
+  meetingCompleted: boolean;
+  createdAt: string;
+}
+
+export interface LeaveRevocationHistoryDTO {
+  id: number;
+  leaveId: number;
+  revokedByUserId: number | null;
+  revokedByName?: string;
+  revokedByRole: string;
+  reason: string;
+  restoredDays: number;
+  restoredLopDays: number;
+  createdAt: string;
+}
+
+export interface NotificationDTO {
+  id: number;
+  recipientUserId: number;
+  institutionId: number | null;
+  department: string;
+  eventType: string;
+  title: string;
+  message: string;
+  relatedEntityType: string;
+  relatedEntityId: string;
+  isRead: boolean;
+  createdAt: string;
+}
+
+export interface CoordinatorVisibilityRuleDTO {
+  coordinatorId: number;
+  coordinatorName: string;
+  coordinatorDepartment: string;
+  scope: string;
+  departmentName: string;
+  isVisible: boolean;
+}
+
+export interface DesignationVisibilityRuleDTO {
+  designationId: number;
+  designationName: string;
+  departmentName: string;
+  isVisible: boolean;
 }
 
 export const DEFAULT_POLICY_SETTINGS: PolicySettingsDTO = {
@@ -152,6 +345,7 @@ export const DEFAULT_POLICY_SETTINGS: PolicySettingsDTO = {
   campusLongitude: null,
   geofenceRadiusMeters: 200,
   geofenceMaxAccuracyMeters: 150,
+  geofenceHysteresisMeters: 25,
 };
 
 export interface HolidayDTO {
@@ -197,6 +391,11 @@ export interface AttendanceRecordDTO {
 
 export interface LeaveApplicationDTO {
   id: number;
+  userId?: number;
+  memberName?: string;
+  employeeId?: string;
+  department?: string;
+  institutionId?: number | null;
   leaveType: 'EL' | 'CL' | 'COMP_OFF';
   durationType: 'FULL' | 'HALF';
   halfDaySession: 'MORNING' | 'AFTERNOON' | null;
@@ -206,7 +405,23 @@ export interface LeaveApplicationDTO {
   chargedDays: number;
   lopDays: number;
   reason: string;
-  status: 'Approved' | 'Cancelled';
+  status: string;
+  hodDecisionBy?: number | null;
+  hodDecisionAt?: string | null;
+  hodRemarks?: string;
+  hodMeetingCompleted?: boolean;
+  hodMeetingAt?: string | null;
+  principalDecisionBy?: number | null;
+  principalDecisionAt?: string | null;
+  principalRemarks?: string;
+  principalMeetingCompleted?: boolean;
+  principalMeetingAt?: string | null;
+  revokedByUserId?: number | null;
+  revokedAt?: string | null;
+  revocationReason?: string;
+  revocationRestored?: boolean;
+  history?: LeaveApprovalHistoryDTO[];
+  revocation?: LeaveRevocationHistoryDTO | null;
   createdAt: string;
   updatedAt: string;
 }
@@ -311,10 +526,16 @@ export interface CompOffTransactionDTO {
 
 export interface AuditLogDTO {
   id: number;
+  actorUserId?: number | null;
+  actorName?: string;
+  actorRole?: string | null;
+  institutionId?: number | null;
+  department?: string | null;
   entityType: string;
   entityId: string;
   action: string;
   summary: string;
+  remarks?: string;
   previousState: unknown;
   newState: unknown;
   createdAt: string;
@@ -331,9 +552,12 @@ export interface BootstrapPayload {
     department: string;
     designation: string;
     coordinator: string;
+    coordinatorIds?: number[];
+    coordinators?: UserCoordinatorDTO[];
     mobileNumber: string;
     officialEmail: string;
     personalEmail: string;
+    institutionId?: number | null;
     institutionName: string;
     profileSubmitted: boolean;
     role: UserRole;
@@ -342,6 +566,7 @@ export interface BootstrapPayload {
   departmentsCatalog: OrgCatalogItemDTO[];
   designationsCatalog: OrgCatalogItemDTO[];
   coordinatorsCatalog: CoordinatorCatalogItemDTO[];
+  institutionsCatalog?: InstitutionDTO[];
   settings: PolicySettingsDTO;
   currentDate: string;
   currentMonthKey: string;
@@ -381,6 +606,8 @@ export interface BootstrapPayload {
     monthlyLeaveLimit: number;
     monthlyLeaveUsed: number;
   };
+  todayPermissionSummary?: DailyPermissionSummaryDTO;
+  unreadNotificationCount?: number;
   attendance: AttendanceRecordDTO[];
   leaves: LeaveApplicationDTO[];
   transactions: LeaveTransactionDTO[];
@@ -401,9 +628,12 @@ export interface TeamMemberRowDTO {
   department: string;
   designation: string;
   coordinator: string;
+  coordinatorIds?: number[];
+  coordinators?: UserCoordinatorDTO[];
   mobileNumber: string;
   officialEmail: string;
   personalEmail: string;
+  institutionId?: number | null;
   institutionName: string;
   role: UserRole;
   todayDate: string;
@@ -492,6 +722,7 @@ export interface TeamAttendanceReadOnlyDTO {
 export interface TeamOverviewPayload {
   selectedDate: string;
   selectedMonth: string;
+  selectedInstitutionId?: number | null;
   summary: {
     totalMembers: number;
     presentToday: number;
@@ -514,8 +745,10 @@ export interface TeamOverviewPayload {
   departmentCatalog: OrgCatalogItemDTO[];
   designationCatalog: OrgCatalogItemDTO[];
   coordinatorCatalog: CoordinatorCatalogItemDTO[];
+  institutions?: InstitutionDTO[];
   viewerRole: UserRole;
   viewerDepartment: string;
+  viewerInstitutionId?: number | null;
 }
 
 export interface TeamMemberDetailPayload {
@@ -546,6 +779,7 @@ export interface StaffDirectoryMemberDTO {
   department: string;
   role: UserRole;
   coordinator: string;
+  coordinatorIds?: number[];
   officialEmail: string;
   personalEmail: string;
 }
@@ -553,7 +787,7 @@ export interface StaffDirectoryMemberDTO {
 export interface StaffDirectoryPayload {
   members: StaffDirectoryMemberDTO[];
   departments: string[];
-  coordinators: Array<{ name: string; department: string }>;
+  coordinators: Array<{ id?: number; name: string; department: string }>;
   roles: UserRole[];
 }
 
@@ -562,7 +796,9 @@ export type NavModule =
   | 'dashboard'
   | 'directory'
   | 'attendance'
+  | 'permissions'
   | 'leaves'
+  | 'approvals'
   | 'balances'
   | 'late'
   | 'halfday'
@@ -571,4 +807,6 @@ export type NavModule =
   | 'holidays'
   | 'history'
   | 'reports'
+  | 'institutions'
+  | 'audit'
   | 'settings';

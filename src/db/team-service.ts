@@ -21,6 +21,8 @@ import {
   getPayCycleRange,
 } from '../lib/policy-engine.ts';
 import { getCanonicalInstitutionName, getOrgCatalogs } from './service.ts';
+import { getUserCoordinatorsMap, listInstitutionsWithStats } from './upgrade-service.ts';
+import { isLeaveApprovedStatus, isCoordinatorVisibleToViewer } from '../shared/workflow.ts';
 import {
   canViewAllDepartments,
   canViewPendingApprovals,
@@ -108,6 +110,8 @@ export async function getTeamOverview(params: {
   selectedMonth?: string;
   viewerRole: UserRole;
   viewerDepartment: string;
+  viewerInstitutionId?: number | null;
+  institutionIdFilter?: number | null;
 }): Promise<TeamOverviewPayload> {
   const selectedDate =
     params.selectedDate && /^\d{4}-\d{2}-\d{2}$/.test(params.selectedDate)
@@ -122,6 +126,10 @@ export async function getTeamOverview(params: {
   const { startDate: cycleStart, endDate: cycleEnd } = getPayCycleRange(selectedMonth);
   const viewerAllDepts = canViewAllDepartments(params.viewerRole);
   const viewerDeptNorm = params.viewerDepartment.trim().toLowerCase();
+  const effectiveInstFilter =
+    params.viewerRole === 'master'
+      ? params.institutionIdFilter ?? null
+      : params.viewerInstitutionId ?? null;
 
   const [
     rawUsers,
@@ -133,6 +141,7 @@ export async function getTeamOverview(params: {
     allHolidays,
     catalogs,
     canonicalInstitution,
+    institutionsList,
   ] = await Promise.all([
     db.select().from(users).where(eq(users.isActive, true)).orderBy(asc(users.displayName), asc(users.id)),
     db.select().from(policySettings),
@@ -150,35 +159,49 @@ export async function getTeamOverview(params: {
     db.select().from(holidayCalendar),
     getOrgCatalogs(db),
     getCanonicalInstitutionName(db),
+    params.viewerRole === 'master' ? listInstitutionsWithStats() : Promise.resolve([]),
   ]);
 
-  const approvedAll = rawUsers.filter((u) => normalizeApprovalStatus(u.approvalStatus) === 'approved');
+  const userCoordsMap = await getUserCoordinatorsMap(rawUsers.map((u) => u.id));
+
+  const instScopedUsers = rawUsers.filter((u) => {
+    if (!effectiveInstFilter) return true;
+    return u.institutionId === effectiveInstFilter || !u.institutionId;
+  });
+
+  const approvedAll = instScopedUsers.filter((u) => normalizeApprovalStatus(u.approvalStatus) === 'approved');
   const allUsers = viewerAllDepts
     ? approvedAll
     : approvedAll.filter((u) => (u.department || '').trim().toLowerCase() === viewerDeptNorm);
   const visibleUserIds = new Set(allUsers.map((u) => u.id));
 
   const pendingUsers: PendingUserDTO[] = canViewPendingApprovals(params.viewerRole)
-    ? rawUsers
+    ? instScopedUsers
         .filter((u) => normalizeApprovalStatus(u.approvalStatus) === 'pending')
         .filter((u) => viewerAllDepts || (u.department || '').trim().toLowerCase() === viewerDeptNorm)
-        .map((u) => ({
-          id: u.id,
-          email: u.email,
-          displayName: u.displayName || '',
-          photoUrl: u.photoUrl,
-          employeeId: u.employeeId || '',
-          department: u.department || '',
-          designation: u.designation || '',
-          coordinator: u.coordinator || '',
-          mobileNumber: u.mobileNumber || '',
-          officialEmail: u.officialEmail || '',
-          personalEmail: u.personalEmail || '',
-          institutionName: canonicalInstitution,
-          profileSubmitted: Boolean(u.profileSubmitted),
-          approvalStatus: normalizeApprovalStatus(u.approvalStatus),
-          createdAt: u.createdAt.toISOString(),
-        }))
+        .map((u) => {
+          const uCoords = userCoordsMap.get(u.id) ?? [];
+          return {
+            id: u.id,
+            email: u.email,
+            displayName: u.displayName || '',
+            photoUrl: u.photoUrl,
+            employeeId: u.employeeId || '',
+            department: u.department || '',
+            designation: u.designation || '',
+            coordinator: u.coordinator || uCoords.map((c) => c.name).join(', '),
+            coordinatorIds: uCoords.map((c) => c.id),
+            coordinators: uCoords,
+            mobileNumber: u.mobileNumber || '',
+            officialEmail: u.officialEmail || '',
+            personalEmail: u.personalEmail || '',
+            institutionId: u.institutionId,
+            institutionName: u.institutionName || canonicalInstitution,
+            profileSubmitted: Boolean(u.profileSubmitted),
+            approvalStatus: normalizeApprovalStatus(u.approvalStatus),
+            createdAt: u.createdAt.toISOString(),
+          };
+        })
     : [];
 
   const settingsByUser = new Map<number, PolicySettingsDTO>();
@@ -294,7 +317,7 @@ export async function getTeamOverview(params: {
 
     const todayRec = uAtt.find((a) => a.date === selectedDate);
     const activeLeaveToday = uLeaves.find(
-      (l) => l.status === 'Approved' && selectedDate >= l.startDate && selectedDate <= l.endDate,
+      (l) => isLeaveApprovedStatus(l.status) && selectedDate >= l.startDate && selectedDate <= l.endDate,
     );
     const activeOdToday = uOds.find(
       (o) => o.status === 'Approved' && selectedDate >= o.date && selectedDate <= (o.endDate || o.date),
@@ -351,11 +374,14 @@ export async function getTeamOverview(params: {
       employeeId: u.employeeId || settings.employeeId,
       department: dept,
       designation: u.designation || '',
-      coordinator: u.coordinator || '',
+      coordinator: u.coordinator || (userCoordsMap.get(u.id) ?? []).map((c) => c.name).join(', '),
+      coordinatorIds: (userCoordsMap.get(u.id) ?? []).map((c) => c.id),
+      coordinators: userCoordsMap.get(u.id) ?? [],
       mobileNumber: u.mobileNumber || '',
       officialEmail: u.officialEmail || '',
       personalEmail: u.personalEmail || '',
-      institutionName: canonicalInstitution,
+      institutionId: u.institutionId,
+      institutionName: u.institutionName || canonicalInstitution,
       role: normalizeRole(u.role),
       todayDate: selectedDate,
       todayMorningTime: todayRec?.morningTime ?? null,
@@ -404,7 +430,7 @@ export async function getTeamOverview(params: {
       const uOds = odsByUser.get(u.id) ?? [];
       const rec = uAtt.find((a) => a.date === ds);
       const hasOd = uOds.some((o) => o.status === 'Approved' && ds >= o.date && ds <= (o.endDate || o.date));
-      const hasLv = uLeaves.some((l) => l.status === 'Approved' && l.durationType === 'FULL' && ds >= l.startDate && ds <= l.endDate);
+      const hasLv = uLeaves.some((l) => isLeaveApprovedStatus(l.status) && l.durationType === 'FULL' && ds >= l.startDate && ds <= l.endDate);
 
       if (hasOd || rec?.classification === 'OD') od++;
       else if (hasLv || rec?.classification === 'Full-Day Leave' || rec?.classification === 'LOP' || rec?.classification === 'Comp-Off') lv++;
@@ -508,13 +534,25 @@ export async function getTeamOverview(params: {
     recentAttendance,
     pendingUsers,
     departments: Array.from(deptSet).sort(),
+    selectedInstitutionId: effectiveInstFilter,
+    institutions: institutionsList,
     departmentCatalog: catalogs.departments,
     designationCatalog: catalogs.designations,
-    coordinatorCatalog: viewerAllDepts
-      ? catalogs.coordinators
-      : catalogs.coordinators.filter((c) => c.department.trim().toLowerCase() === viewerDeptNorm),
+    coordinatorCatalog: catalogs.coordinators.filter((c) =>
+      isCoordinatorVisibleToViewer({
+        coordinator: {
+          id: c.id,
+          department: c.department,
+          scope: (c as { scope?: string }).scope ?? 'department',
+          isActive: c.isActive,
+        },
+        viewerRole: params.viewerRole,
+        viewerDepartment: params.viewerDepartment,
+      }),
+    ),
     viewerRole: params.viewerRole,
     viewerDepartment: params.viewerDepartment,
+    viewerInstitutionId: params.viewerInstitutionId ?? null,
   };
 }
 
@@ -527,12 +565,14 @@ export async function getTeamMemberDetail(
   referenceDate: string,
   viewerRole: UserRole,
   viewerDepartment: string,
+  viewerInstitutionId?: number | null,
 ): Promise<TeamMemberDetailPayload | null> {
   const overview = await getTeamOverview({
     selectedDate: referenceDate,
     selectedMonth: monthKey,
     viewerRole,
     viewerDepartment,
+    viewerInstitutionId,
   });
   const member = overview.members.find((m) => m.id === memberId);
   if (!member) return null;

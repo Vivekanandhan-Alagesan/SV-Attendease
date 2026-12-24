@@ -31,6 +31,19 @@ import {
 } from './src/db/service.ts';
 import { getTeamMemberDetail, getTeamOverview } from './src/db/team-service.ts';
 import {
+  emitNotification,
+  findApproverUserIds,
+  getUserCoordinatorsMap,
+  resolveInstitutionId,
+  syncUserCoordinators,
+} from './src/db/upgrade-service.ts';
+import { leaveApprovalHistory } from './src/db/schema.ts';
+import { registerUpgradeRoutes } from './src/routes/upgrade-routes.ts';
+import {
+  LEAVE_STATUSES,
+  resolveCoordinatorScopeForCreator,
+} from './src/shared/workflow.ts';
+import {
   checkDayHoliday,
   evaluateGeofence,
   getCycleWindowForDate,
@@ -898,12 +911,15 @@ app.post('/api/leaves', requireAuth, async (req: AuthRequest, res: Response) => 
       }
     }
 
+    const instId = await resolveInstitutionId(user.institutionId);
     await db.transaction(async (tx) => {
       const totalDays = durationType === 'HALF' ? 0.5 : workingDates.length;
       const [inserted] = await tx
         .insert(leaveApplications)
         .values({
           userId: user.id,
+          institutionId: instId,
+          department: user.department || '',
           leaveType,
           durationType,
           halfDaySession: durationType === 'HALF' ? (halfDaySession || 'MORNING') : null,
@@ -911,28 +927,49 @@ app.post('/api/leaves', requireAuth, async (req: AuthRequest, res: Response) => 
           endDate,
           totalDays,
           reason,
-          status: 'Approved',
+          status: LEAVE_STATUSES.PENDING_HOD,
         })
         .returning();
 
-      if (leaveType === 'COMP_OFF') {
-        await tx.insert(compOffTransactions).values({
-          userId: user.id,
-          transactionType: 'USE',
-          workDate: startDate,
-          days: totalDays,
-          status: 'Used',
-          reason: `Availed Comp-Off: ${reason}`,
-        });
-      }
+      await tx.insert(leaveApprovalHistory).values({
+        leaveId: inserted.id,
+        actorUserId: user.id,
+        actorRole: normalizeRole(user.role),
+        fromStatus: 'Draft',
+        toStatus: LEAVE_STATUSES.PENDING_HOD,
+        action: 'STAFF_SUBMIT',
+        remarks: reason,
+        meetingCompleted: false,
+      });
 
       await logAudit(tx, {
         userId: user.id,
+        actorUserId: user.id,
+        actorRole: normalizeRole(user.role),
+        institutionId: instId,
+        department: user.department || '',
         entityType: 'LEAVE',
         entityId: inserted.id,
         action: 'CREATE',
-        summary: `Applied ${durationType === 'HALF' ? 'Half-Day ' : ''}${leaveType} leave (${startDate}${startDate !== endDate ? ` to ${endDate}` : ''}) — ${reason}`,
+        summary: `Applied ${durationType === 'HALF' ? 'Half-Day ' : ''}${leaveType} leave (${startDate}${startDate !== endDate ? ` to ${endDate}` : ''}) — Pending with HoD`,
+        remarks: reason,
         newState: inserted,
+      });
+
+      const hodIds = await findApproverUserIds({
+        institutionId: instId,
+        department: user.department || '',
+        roles: ['hod'],
+      });
+      await emitNotification(tx, {
+        recipientUserIds: hodIds,
+        institutionId: instId,
+        department: user.department || '',
+        eventType: 'LEAVE_SUBMITTED',
+        title: 'New Leave Application (Pending with HoD)',
+        message: `${user.displayName || user.email} applied ${leaveType} (${startDate} to ${endDate}).`,
+        relatedEntityType: 'LEAVE',
+        relatedEntityId: inserted.id,
       });
 
       await recomputeUserLedgerInTx(tx, user.id, today);
@@ -2158,15 +2195,28 @@ app.post('/api/org/coordinators', requireAuth, async (req: AuthRequest, res: Res
       res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid Co-Ordinator details' });
       return;
     }
-    const targetDept = actorRole === 'hod' ? actor.department : (parsed.data.department || actor.department);
+    // HR can ONLY create coordinators inside the Office department!
+    const targetDept =
+      actorRole === 'hod'
+        ? actor.department
+        : actorRole === 'hr'
+          ? 'Office'
+          : (parsed.data.department || actor.department);
     if (!targetDept?.trim()) {
       res.status(400).json({ error: 'Department is required for a Co-Ordinator.' });
       return;
     }
     if (!canManageCoordinatorForDepartment({ role: actorRole, department: actor.department }, targetDept)) {
-      res.status(403).json({ error: 'HoDs can only manage Co-Ordinators in their own department.' });
+      res.status(403).json({
+        error:
+          actorRole === 'hr'
+            ? 'HR can only create Co-Ordinators under the Office department.'
+            : 'HoDs can only manage Co-Ordinators in their own department.',
+      });
       return;
     }
+    const instId = await resolveInstitutionId(actor.institutionId);
+    const scope = resolveCoordinatorScopeForCreator(actorRole, (req.body as { scope?: string })?.scope);
     const [existing] = await db
       .select()
       .from(coordinators)
@@ -2176,8 +2226,12 @@ app.post('/api/org/coordinators', requireAuth, async (req: AuthRequest, res: Res
       return;
     }
     await db.insert(coordinators).values({
+      institutionId: instId,
       name: parsed.data.name,
       department: targetDept.trim(),
+      scope,
+      createdByUserId: actor.id,
+      createdByRole: actorRole,
       description: parsed.data.description || '',
     });
     res.status(201).json(await getOrgCatalogs(db));
@@ -2307,11 +2361,14 @@ app.get('/api/team/overview', requireAuth, async (req: AuthRequest, res: Respons
     const rawMonth = typeof req.query.month === 'string' ? req.query.month : '';
     const selectedMonth = /^\d{4}-\d{2}$/.test(rawMonth) ? rawMonth : getPayCycleKeyForDate(selectedDate);
 
+    const instFilter = req.query.institutionId ? Number(req.query.institutionId) : null;
     const overview = await getTeamOverview({
       selectedDate,
       selectedMonth,
       viewerRole,
       viewerDepartment: user.department,
+      viewerInstitutionId: user.institutionId ?? null,
+      institutionIdFilter: viewerRole === 'master' && instFilter ? instFilter : null,
     });
     res.json(overview);
   } catch (error) {
@@ -2339,7 +2396,14 @@ app.get('/api/team/member/:memberId/detail', requireAuth, async (req: AuthReques
     const rawMonth = typeof req.query.month === 'string' ? req.query.month : '';
     const monthKey = /^\d{4}-\d{2}$/.test(rawMonth) ? rawMonth : getPayCycleKeyForDate(today);
 
-    const detail = await getTeamMemberDetail(memberId, monthKey, today, viewerRole, user.department);
+    const detail = await getTeamMemberDetail(
+      memberId,
+      monthKey,
+      today,
+      viewerRole,
+      user.department,
+      user.institutionId ?? null,
+    );
     if (!detail) {
       res.status(404).json({ error: 'Teammate not found or outside your department scope' });
       return;
@@ -2356,7 +2420,8 @@ const memberProfilePatchSchema = z.object({
   employeeId: z.string().trim().min(1, 'Employee number is required').max(50).optional(),
   department: z.string().trim().min(1).max(120).optional(),
   designation: z.string().trim().min(1).max(120).optional(),
-  coordinator: z.string().trim().max(120).optional(),
+  coordinator: z.string().trim().max(500).optional(),
+  coordinatorIds: z.array(z.number().int().positive()).optional(),
   mobileNumber: z.string().trim().max(25).optional(),
   officialEmail: z.string().trim().max(180).optional(),
   personalEmail: z.string().trim().max(180).optional(),
@@ -2433,7 +2498,10 @@ app.patch('/api/team/member/:memberId/profile', requireAuth, async (req: AuthReq
       nextDepartment = parsed.data.department;
     }
 
-    if (parsed.data.coordinator !== undefined && !canManageCoordinatorForDepartment({ role: actorRole, department: actor.department }, nextDepartment)) {
+    if (
+      (parsed.data.coordinator !== undefined || parsed.data.coordinatorIds !== undefined) &&
+      !canManageCoordinatorForDepartment({ role: actorRole, department: actor.department }, nextDepartment)
+    ) {
       res.status(403).json({ error: 'You do not have permission to allocate Co-Ordinator for this department.' });
       return;
     }
@@ -2464,6 +2532,16 @@ app.patch('/api/team/member/:memberId/profile', requireAuth, async (req: AuthReq
     }
 
     const updated = await db.transaction(async (tx) => {
+      let resolvedCoordDisplay = nextCoordinator;
+      if (parsed.data.coordinatorIds !== undefined) {
+        const synced = await syncUserCoordinators(tx, {
+          userId: memberId,
+          coordinatorIds: parsed.data.coordinatorIds,
+          assignedByUserId: actor.id,
+        });
+        resolvedCoordDisplay = synced.displaySnapshot;
+      }
+
       const [row] = await tx
         .update(users)
         .set({
@@ -2471,7 +2549,7 @@ app.patch('/api/team/member/:memberId/profile', requireAuth, async (req: AuthReq
           employeeId: nextEmployeeId,
           department: nextDepartment,
           designation: nextDesignation,
-          coordinator: nextCoordinator,
+          coordinator: resolvedCoordDisplay,
           mobileNumber: nextMobileNumber,
           officialEmail: nextOfficialEmail,
           personalEmail: nextPersonalEmail,
@@ -2492,10 +2570,14 @@ app.patch('/api/team/member/:memberId/profile', requireAuth, async (req: AuthReq
 
       await logAudit(tx, {
         userId: memberId,
+        actorUserId: actor.id,
+        actorRole,
+        institutionId: target.institutionId ?? actor.institutionId ?? null,
+        department: nextDepartment,
         entityType: 'SETTINGS',
         entityId: memberId,
         action: 'UPDATE',
-        summary: `Profile updated by ${actor.displayName} (${actorRole.toUpperCase()}): ${nextDisplayName}, ${nextEmployeeId}, ${nextDepartment}, ${nextDesignation}, Co-Ordinator: ${nextCoordinator || 'Unassigned'}, role ${nextRole}.`,
+        summary: `Profile updated by ${actor.displayName} (${actorRole.toUpperCase()}): ${nextDisplayName}, ${nextEmployeeId}, ${nextDepartment}, ${nextDesignation}, Co-Ordinator: ${resolvedCoordDisplay || 'Unassigned'}, role ${nextRole}.`,
         previousState: {
           displayName: target.displayName,
           employeeId: target.employeeId,
@@ -2807,6 +2889,9 @@ app.post('/api/team/approvals/:memberId', requireAuth, async (req: AuthRequest, 
 // Strictly projects ONLY: ID no, Name, Mobile no, Mail ID, Department, Role, Co-Ordinator, Official Mail, Personal Mail.
 app.get('/api/directory', requireAuth, async (req: AuthRequest, res: Response) => {
   try {
+    const viewer = await resolveUser(req);
+    const viewerRole = normalizeRole(viewer.role);
+    const viewerInstId = await resolveInstitutionId(viewer.institutionId);
     const q = typeof req.query.q === 'string' ? req.query.q.trim().toLowerCase() : '';
     const deptFilter = typeof req.query.department === 'string' ? req.query.department.trim().toLowerCase() : '';
     const roleFilter = typeof req.query.role === 'string' ? req.query.role.trim().toLowerCase() : '';
@@ -2825,40 +2910,53 @@ app.get('/api/directory', requireAuth, async (req: AuthRequest, res: Response) =
         officialEmail: users.officialEmail,
         personalEmail: users.personalEmail,
         approvalStatus: users.approvalStatus,
+        institutionId: users.institutionId,
       })
       .from(users)
       .where(eq(users.isActive, true));
 
+    const userCoordsMap = await getUserCoordinatorsMap(rows.map((r) => r.id));
+
     const approved = rows
       .filter((r) => normalizeApprovalStatus(r.approvalStatus) === 'approved')
-      .map((r) => ({
-        id: r.id,
-        employeeId: r.employeeId || '',
-        displayName: r.displayName || r.email.split('@')[0] || '',
-        mobileNumber: r.mobileNumber || '',
-        email: r.email,
-        department: r.department || '',
-        role: normalizeRole(r.role),
-        coordinator: r.coordinator || '',
-        officialEmail: r.officialEmail || '',
-        personalEmail: r.personalEmail || '',
-      }))
+      .filter((r) => viewerRole === 'master' || !r.institutionId || r.institutionId === viewerInstId)
+      .map((r) => {
+        const assigned = userCoordsMap.get(r.id) ?? [];
+        return {
+          id: r.id,
+          employeeId: r.employeeId || '',
+          displayName: r.displayName || r.email.split('@')[0] || '',
+          mobileNumber: r.mobileNumber || '',
+          email: r.email,
+          department: r.department || '',
+          role: normalizeRole(r.role),
+          coordinator: assigned.length > 0 ? assigned.map((c) => c.name).join(', ') : (r.coordinator || ''),
+          coordinatorIds: assigned.map((c) => c.id),
+          officialEmail: r.officialEmail || '',
+          personalEmail: r.personalEmail || '',
+        };
+      })
       .sort((a, b) => a.displayName.localeCompare(b.displayName) || a.employeeId.localeCompare(b.employeeId));
 
     const departmentsSet = new Set<string>();
-    const coordMap = new Map<string, { name: string; department: string }>();
+    const coordMap = new Map<string, { id?: number; name: string; department: string }>();
     for (const m of approved) {
       if (m.department) departmentsSet.add(m.department);
       if (m.coordinator) {
-        const key = `${m.department.toLowerCase()}::${m.coordinator.toLowerCase()}`;
-        if (!coordMap.has(key)) coordMap.set(key, { name: m.coordinator, department: m.department });
+        for (const part of m.coordinator.split(',').map((s) => s.trim()).filter(Boolean)) {
+          const key = `${m.department.toLowerCase()}::${part.toLowerCase()}`;
+          if (!coordMap.has(key)) coordMap.set(key, { name: part, department: m.department });
+        }
       }
     }
 
     const filtered = approved.filter((m) => {
       if (deptFilter && m.department.toLowerCase() !== deptFilter) return false;
       if (roleFilter && m.role !== roleFilter) return false;
-      if (coordFilter && m.coordinator.toLowerCase() !== coordFilter) return false;
+      if (coordFilter) {
+        const parts = m.coordinator.split(',').map((s) => s.trim().toLowerCase());
+        if (!parts.includes(coordFilter) && !m.coordinator.toLowerCase().includes(coordFilter)) return false;
+      }
       if (q) {
         const haystack = [
           m.employeeId,
@@ -2906,6 +3004,20 @@ app.get('/api/holiday-check', requireAuth, async (req: AuthRequest, res: Respons
   } catch (error) {
     res.status(500).json({ error: 'Failed to evaluate holiday status' });
   }
+});
+
+// Mount Master Upgrade routes (Institutions, Sub Masters, Geofence Events, Permissions, Two-Level Leave Workflow, Visibility, Notifications, Audit Logs)
+registerUpgradeRoutes(app, (req, res, next) => {
+  requireAuth(req as AuthRequest, res, async () => {
+    try {
+      (req as Request & { dbUser?: typeof users.$inferSelect }).dbUser = await resolveUser(
+        req as AuthRequest,
+      );
+      next();
+    } catch (err) {
+      res.status(500).json({ error: (err as Error).message || 'Failed to resolve authenticated user.' });
+    }
+  });
 });
 
 // Start Vite dev middleware or serve static production build

@@ -42,6 +42,16 @@ import {
   type OrgCatalogItemDTO,
   type PolicySettingsDTO,
 } from '../shared/types.ts';
+import { isLeaveApprovedStatus } from '../shared/workflow.ts';
+import {
+  ensureDefaultInstitution,
+  getLeaveApprovalHistoryMap,
+  getLeaveRevocationMap,
+  getOrComputeTodayPermissionSummary,
+  getUserCoordinatorsMap,
+  getUserNotifications,
+  listInstitutionsWithStats,
+} from './upgrade-service.ts';
 
 type DbExecutor = typeof db | Parameters<Parameters<typeof db.transaction>[0]>[0];
 
@@ -155,20 +165,30 @@ export async function logAudit(
   tx: DbExecutor,
   params: {
     userId: number;
+    actorUserId?: number | null;
+    actorRole?: string | null;
+    institutionId?: number | null;
+    department?: string | null;
     entityType: string;
     entityId: string | number;
     action: string;
     summary: string;
+    remarks?: string;
     previousState?: unknown;
     newState?: unknown;
   },
 ) {
   await tx.insert(auditLogs).values({
     userId: params.userId,
+    actorUserId: params.actorUserId ?? params.userId,
+    actorRole: params.actorRole ?? null,
+    institutionId: params.institutionId ?? null,
+    department: params.department ?? '',
     entityType: params.entityType,
     entityId: String(params.entityId),
     action: params.action,
     summary: params.summary,
+    remarks: params.remarks ?? '',
     previousState: params.previousState ?? null,
     newState: params.newState ?? null,
   });
@@ -316,6 +336,7 @@ export async function getOrgCatalogs(executor: DbExecutor = db): Promise<{
   return {
     departments: deptRows.map((d) => ({
       id: d.id,
+      institutionId: d.institutionId,
       name: d.name,
       description: d.description,
       isActive: d.isActive,
@@ -323,6 +344,7 @@ export async function getOrgCatalogs(executor: DbExecutor = db): Promise<{
     })),
     designations: desigRows.map((d) => ({
       id: d.id,
+      institutionId: d.institutionId,
       name: d.name,
       description: d.description,
       isActive: d.isActive,
@@ -330,8 +352,11 @@ export async function getOrgCatalogs(executor: DbExecutor = db): Promise<{
     })),
     coordinators: coordRows.map((c) => ({
       id: c.id,
+      institutionId: c.institutionId,
       name: c.name,
       department: c.department,
+      scope: c.scope,
+      createdByRole: c.createdByRole,
       description: c.description,
       isActive: c.isActive,
       memberCount: coordCounts.get(`${c.department.trim().toLowerCase()}::${c.name.trim().toLowerCase()}`) ?? 0,
@@ -702,7 +727,7 @@ export async function getBootstrapData(
     ).length;
     const totalHalfDays = halfRows.length;
     const totalAbsentDays = attRows.filter((a) => a.classification === 'LOP').length +
-      leaveRows.filter((l) => l.status === 'Approved' && l.lopDays > 0).reduce((s, l) => s + l.lopDays, 0);
+      leaveRows.filter((l) => isLeaveApprovedStatus(l.status) && l.lopDays > 0).reduce((s, l) => s + l.lopDays, 0);
 
     const monthAttPresent = currentMonthSummary.presentDays;
     const monthlyAttendancePercent =
@@ -710,10 +735,29 @@ export async function getBootstrapData(
         ? Math.min(100, Number(((monthAttPresent / monthWorkInfo.elapsedToDate) * 100).toFixed(1)))
         : 0;
 
-    const [catalogs, canonicalInstitution] = await Promise.all([
+    const leaveIds = leaveRows.map((l) => l.id);
+    const [
+      catalogs,
+      canonicalInstitution,
+      userCoordsMap,
+      todayPermissionSummary,
+      notifBundle,
+      institutionsList,
+      leaveHistMap,
+      leaveRevMap,
+    ] = await Promise.all([
       getOrgCatalogs(db),
       getCanonicalInstitutionName(db),
+      getUserCoordinatorsMap([user.id]),
+      getOrComputeTodayPermissionSummary(user.id, user.institutionId ?? null, today),
+      getUserNotifications(user.id, 30),
+      normalizeRole(user.role) === 'master' ? listInstitutionsWithStats() : Promise.resolve([]),
+      getLeaveApprovalHistoryMap(leaveIds),
+      getLeaveRevocationMap(leaveIds),
     ]);
+    const myCoords = userCoordsMap.get(user.id) ?? [];
+    const defaultInst = user.institutionId ? null : await ensureDefaultInstitution();
+    const effectiveInstitutionId = user.institutionId ?? defaultInst?.id ?? null;
 
     return {
       user: {
@@ -725,11 +769,14 @@ export async function getBootstrapData(
         employeeId: user.employeeId || settings.employeeId,
         department: user.department,
         designation: user.designation || '',
-        coordinator: user.coordinator || '',
+        coordinator: user.coordinator || myCoords.map((c) => c.name).join(', '),
+        coordinatorIds: myCoords.map((c) => c.id),
+        coordinators: myCoords,
         mobileNumber: user.mobileNumber || '',
         officialEmail: user.officialEmail || '',
         personalEmail: user.personalEmail || '',
-        institutionName: canonicalInstitution,
+        institutionId: effectiveInstitutionId,
+        institutionName: user.institutionName || canonicalInstitution,
         profileSubmitted: Boolean(user.profileSubmitted),
         role: normalizeRole(user.role),
         approvalStatus: normalizeApprovalStatus(user.approvalStatus),
@@ -737,14 +784,19 @@ export async function getBootstrapData(
       departmentsCatalog: catalogs.departments,
       designationsCatalog: catalogs.designations,
       coordinatorsCatalog: catalogs.coordinators,
+      institutionsCatalog: institutionsList,
+      todayPermissionSummary,
+      unreadNotificationCount: notifBundle.unreadCount,
       settings: {
         ...settings,
-        institutionName: canonicalInstitution,
+        institutionId: effectiveInstitutionId,
+        institutionName: user.institutionName || canonicalInstitution,
         employeeName: user.displayName || settings.employeeName,
         employeeId: user.employeeId || settings.employeeId,
         department: user.department,
         designation: user.designation || '',
-        coordinator: user.coordinator || '',
+        coordinator: user.coordinator || myCoords.map((c) => c.name).join(', '),
+        coordinatorIds: myCoords.map((c) => c.id),
         mobileNumber: user.mobileNumber || '',
         officialEmail: user.officialEmail || '',
         personalEmail: user.personalEmail || '',
@@ -859,6 +911,9 @@ export async function getBootstrapData(
       })),
       leaves: leaveRows.map((l) => ({
         id: l.id,
+        userId: l.userId,
+        department: l.department || user.department,
+        institutionId: l.institutionId ?? effectiveInstitutionId,
         leaveType: l.leaveType as 'EL' | 'CL' | 'COMP_OFF',
         durationType: l.durationType as 'FULL' | 'HALF',
         halfDaySession: l.halfDaySession as 'MORNING' | 'AFTERNOON' | null,
@@ -868,7 +923,23 @@ export async function getBootstrapData(
         chargedDays: l.chargedDays,
         lopDays: l.lopDays,
         reason: l.reason,
-        status: l.status as 'Approved' | 'Cancelled',
+        status: l.status,
+        hodDecisionBy: l.hodDecisionBy,
+        hodDecisionAt: l.hodDecisionAt ? l.hodDecisionAt.toISOString() : null,
+        hodRemarks: l.hodRemarks,
+        hodMeetingCompleted: l.hodMeetingCompleted,
+        hodMeetingAt: l.hodMeetingAt ? l.hodMeetingAt.toISOString() : null,
+        principalDecisionBy: l.principalDecisionBy,
+        principalDecisionAt: l.principalDecisionAt ? l.principalDecisionAt.toISOString() : null,
+        principalRemarks: l.principalRemarks,
+        principalMeetingCompleted: l.principalMeetingCompleted,
+        principalMeetingAt: l.principalMeetingAt ? l.principalMeetingAt.toISOString() : null,
+        revokedByUserId: l.revokedByUserId,
+        revokedAt: l.revokedAt ? l.revokedAt.toISOString() : null,
+        revocationReason: l.revocationReason,
+        revocationRestored: l.revocationRestored,
+        history: leaveHistMap.get(l.id) ?? [],
+        revocation: leaveRevMap.get(l.id) ?? null,
         createdAt: l.createdAt.toISOString(),
         updatedAt: l.updatedAt.toISOString(),
       })),

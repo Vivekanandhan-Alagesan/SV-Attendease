@@ -6,8 +6,10 @@ import {
   AlertTriangle,
   BarChart3,
   Briefcase,
+  Building2,
   CalendarDays,
   CalendarOff,
+  ClipboardCheck,
   Clock,
   Contact,
   FileCheck2,
@@ -18,6 +20,7 @@ import {
   Moon,
   RefreshCw,
   Settings,
+  ShieldCheck,
   Sun,
   Timer,
   Users,
@@ -26,7 +29,14 @@ import {
 } from 'lucide-react';
 import { auth, authFetch, logOut, signInWithGoogle } from './lib/firebase';
 import { cn, formatPayCycleRange } from './lib/utils';
-import { ROLE_LABELS, canViewTeamDashboard } from './shared/rbac';
+import {
+  ROLE_LABELS,
+  canManageInstitutions,
+  canManageVisibility,
+  canViewAuditLogs,
+  canViewLeaveApprovalsQueue,
+  canViewTeamDashboard,
+} from './shared/rbac';
 import type {
   AuthStatusPayload,
   BootstrapPayload,
@@ -46,6 +56,11 @@ import { HistoryView, ReportsView } from './components/HistoryReportsModule';
 import { SettingsView } from './components/SettingsModule';
 import { TeamDashboardView } from './components/TeamDashboardView';
 import { StaffDirectoryView } from './components/StaffDirectoryView';
+import { NotificationsBell } from './components/NotificationsBell';
+import { GeofenceTrackerPanel } from './components/GeofenceTrackerPanel';
+import { PermissionModule } from './components/PermissionModule';
+import { LeaveApprovalModule } from './components/LeaveApprovalModule';
+import { AdminPlatformModule } from './components/AdminPlatformModule';
 import { MobileInstallBanner, OfflineIndicator, PWAInstallButton } from './components/PWAControls';
 import { LocationStatusCard, useLiveLocation } from './components/LocationCapture';
 import { Button, ConfirmDialog, Field, Input, Modal, Select, Textarea } from './components/ui/Primitives';
@@ -55,12 +70,17 @@ const NAV_ITEMS: Array<{
   label: string;
   icon: React.ComponentType<{ className?: string }>;
   teamAccess?: boolean;
+  approvalsAccess?: boolean;
+  platformAccess?: boolean;
+  auditAccess?: boolean;
 }> = [
   { id: 'team', label: 'Team Overview', icon: Users, teamAccess: true },
   { id: 'dashboard', label: 'My Dashboard', icon: LayoutDashboard },
   { id: 'directory', label: 'Staff Directory', icon: Contact },
   { id: 'attendance', label: 'Daily Attendance', icon: Clock },
+  { id: 'permissions', label: 'Permissions', icon: Timer },
   { id: 'leaves', label: 'Leave Management', icon: CalendarOff },
+  { id: 'approvals', label: 'Leave Approvals', icon: ClipboardCheck, approvalsAccess: true },
   { id: 'balances', label: 'Balances & Cycles', icon: Wallet },
   { id: 'late', label: 'Late Arrival', icon: Timer },
   { id: 'halfday', label: 'Half-Day', icon: AlertTriangle },
@@ -68,6 +88,8 @@ const NAV_ITEMS: Array<{
   { id: 'compoff', label: 'Comp-Off', icon: FileCheck2 },
   { id: 'holidays', label: 'Holiday Calendar', icon: CalendarDays },
   { id: 'history', label: 'History & Audit', icon: History },
+  { id: 'audit', label: 'System Audit Logs', icon: ShieldCheck, auditAccess: true },
+  { id: 'institutions', label: 'Institutions & Access', icon: Building2, platformAccess: true },
   { id: 'reports', label: 'Reports', icon: BarChart3 },
   { id: 'settings', label: 'Settings', icon: Settings },
 ];
@@ -437,7 +459,18 @@ export default function App() {
   }
 
   const hasTeamAccess = data ? canViewTeamDashboard(data.user.role) : false;
-  const visibleNavItems = NAV_ITEMS.filter((item) => !item.teamAccess || hasTeamAccess);
+  const hasApprovalsAccess = data ? canViewLeaveApprovalsQueue(data.user.role) : false;
+  const hasPlatformAccess = data
+    ? canManageInstitutions(data.user.role) || canManageVisibility(data.user.role)
+    : false;
+  const hasAuditAccess = data ? canViewAuditLogs(data.user.role) : false;
+  const visibleNavItems = NAV_ITEMS.filter((item) => {
+    if (item.teamAccess && !hasTeamAccess) return false;
+    if (item.approvalsAccess && !hasApprovalsAccess) return false;
+    if (item.platformAccess && !hasPlatformAccess) return false;
+    if (item.auditAccess && !hasAuditAccess) return false;
+    return true;
+  });
   const mobilePrimary = hasTeamAccess ? MOBILE_PRIMARY_OWNER : MOBILE_PRIMARY_MEMBER;
   const activeNav = visibleNavItems.find((i) => i.id === activeModule) || visibleNavItems[0];
 
@@ -624,6 +657,7 @@ export default function App() {
           </div>
 
           <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+            <NotificationsBell initialUnread={data?.unreadNotificationCount ?? 0} />
             <PWAInstallButton variant="compact" />
             <button
               type="button"
@@ -708,11 +742,28 @@ export default function App() {
               )}
               {activeModule === 'directory' && <StaffDirectoryView />}
               {activeModule === 'attendance' && (
-                <DailyAttendanceView
-                  data={data}
-                  onMarkMorning={handleMarkMorning}
-                  onMarkEvening={handleMarkEvening}
-                  onEditAttendance={handleEditAttendance}
+                <div className="space-y-6">
+                  <DailyAttendanceView
+                    data={data}
+                    onMarkMorning={handleMarkMorning}
+                    onMarkEvening={handleMarkEvening}
+                    onEditAttendance={handleEditAttendance}
+                  />
+                  <GeofenceTrackerPanel
+                    role={data.user.role}
+                    onChanged={loadWorkspace}
+                    onToast={(msg, tone) =>
+                      tone === 'error' ? toast.error(msg) : toast.success(msg)
+                    }
+                  />
+                </div>
+              )}
+              {activeModule === 'permissions' && (
+                <PermissionModule
+                  role={data.user.role}
+                  onToast={(msg, tone) =>
+                    tone === 'error' ? toast.error(msg) : toast.success(msg)
+                  }
                 />
               )}
               {activeModule === 'leaves' && (
@@ -721,6 +772,33 @@ export default function App() {
                   onApplyLeave={handleApplyLeave}
                   onEditLeave={handleEditLeave}
                   onCancelLeave={handleCancelLeave}
+                />
+              )}
+              {activeModule === 'approvals' && hasApprovalsAccess && (
+                <LeaveApprovalModule
+                  role={data.user.role}
+                  onChanged={loadWorkspace}
+                  onToast={(msg, tone) =>
+                    tone === 'error' ? toast.error(msg) : toast.success(msg)
+                  }
+                />
+              )}
+              {activeModule === 'institutions' && hasPlatformAccess && (
+                <AdminPlatformModule
+                  mode="institutions"
+                  role={data.user.role}
+                  onToast={(msg, tone) =>
+                    tone === 'error' ? toast.error(msg) : toast.success(msg)
+                  }
+                />
+              )}
+              {activeModule === 'audit' && hasAuditAccess && (
+                <AdminPlatformModule
+                  mode="audit"
+                  role={data.user.role}
+                  onToast={(msg, tone) =>
+                    tone === 'error' ? toast.error(msg) : toast.success(msg)
+                  }
                 />
               )}
               {activeModule === 'balances' && <BalancesAndCyclesView data={data} />}
