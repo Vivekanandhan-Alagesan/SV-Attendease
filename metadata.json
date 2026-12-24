@@ -1,0 +1,6 @@
+{
+  "name": "LeaveDesk — Personal Attendance & Leave Management",
+  "description": "Personal HR attendance, leave cycle automation, grace tracking, OD, compensatory off, holiday calendar, and policy reporting application.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
