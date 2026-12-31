@@ -700,7 +700,12 @@ export async function recordGeofenceEvent(params: {
   source?: 'AUTO_GPS' | 'MANUAL' | 'ADMIN_CORRECTION';
   reason?: string;
   clientEventId?: string | null;
-}): Promise<{ event: GeofenceEventDTO; summary: DailyPermissionSummaryDTO; deduplicated: boolean }> {
+}): Promise<{
+  event: GeofenceEventDTO;
+  summary: DailyPermissionSummaryDTO;
+  deduplicated: boolean;
+  autoPunchInApplied: boolean;
+}> {
   const instId = await resolveInstitutionId(params.user.institutionId);
   const cfg = await getInstitutionGeofenceConfig(instId);
 
@@ -723,6 +728,7 @@ export async function recordGeofenceEvent(params: {
         event: mapGeofenceEventDTO(existing),
         summary,
         deduplicated: true,
+        autoPunchInApplied: false,
       };
     }
   }
@@ -736,23 +742,25 @@ export async function recordGeofenceEvent(params: {
   let status: string = 'RECORDED';
   let noteReason = params.reason || '';
 
-  if (
-    cfg.geofenceEnabled &&
-    cfg.campusLatitude !== null &&
-    cfg.campusLongitude !== null &&
+  const hasCampus = cfg.campusLatitude !== null && cfg.campusLongitude !== null;
+  const hasCoords =
     params.latitude !== null &&
     params.latitude !== undefined &&
     params.longitude !== null &&
-    params.longitude !== undefined
-  ) {
+    params.longitude !== undefined;
+
+  if (cfg.geofenceEnabled && hasCampus && !hasCoords && (params.source ?? 'AUTO_GPS') === 'AUTO_GPS') {
+    status = 'LOW_ACCURACY';
+    noteReason = noteReason || 'Live GPS coordinates are required for automatic geofence events.';
+  } else if (cfg.geofenceEnabled && hasCampus && hasCoords) {
     const evalRes = evaluateGeofenceReading({
-      campusLatitude: cfg.campusLatitude,
-      campusLongitude: cfg.campusLongitude,
+      campusLatitude: cfg.campusLatitude!,
+      campusLongitude: cfg.campusLongitude!,
       radiusMeters: cfg.geofenceRadiusMeters,
       maxAccuracyMeters: cfg.geofenceMaxAccuracyMeters,
       hysteresisMeters: cfg.geofenceHysteresisMeters,
-      latitude: params.latitude,
-      longitude: params.longitude,
+      latitude: params.latitude!,
+      longitude: params.longitude!,
       accuracyMeters: params.accuracyM ?? 9999,
     });
     distanceM = evalRes.distanceMeters;
@@ -762,6 +770,15 @@ export async function recordGeofenceEvent(params: {
     } else if (evalRes.insideState === 'BUFFER') {
       status = 'IGNORED_DUPLICATE';
       noteReason = noteReason || evalRes.reason;
+    } else if (
+      (params.eventType === 'ENTER' || params.eventType === 'RE_ENTER') &&
+      evalRes.insideState === 'OUTSIDE'
+    ) {
+      status = 'OUTSIDE_GEOFENCE';
+      noteReason = noteReason || evalRes.reason;
+    } else if (params.eventType === 'EXIT' && evalRes.insideState === 'INSIDE') {
+      status = 'IGNORED_DUPLICATE';
+      noteReason = noteReason || 'Still inside campus boundary; exit event suppressed.';
     }
   }
 
@@ -778,7 +795,10 @@ export async function recordGeofenceEvent(params: {
       .orderBy(asc(geofenceEvents.eventTimestamp), asc(geofenceEvents.id));
 
     const validPrior = todayEvents.filter(
-      (e) => e.status !== 'IGNORED_DUPLICATE' && e.status !== 'LOW_ACCURACY',
+      (e) =>
+        e.status !== 'IGNORED_DUPLICATE' &&
+        e.status !== 'LOW_ACCURACY' &&
+        e.status !== 'OUTSIDE_GEOFENCE',
     );
     const lastValid = validPrior[validPrior.length - 1];
 
@@ -816,10 +836,13 @@ export async function recordGeofenceEvent(params: {
       })
       .returning();
 
+    let autoPunchInApplied = false;
+
     // Auto Punch-In on FIRST valid entry of the day (no duplicate punch-ins)
     if (
       status !== 'IGNORED_DUPLICATE' &&
       status !== 'LOW_ACCURACY' &&
+      status !== 'OUTSIDE_GEOFENCE' &&
       resolvedType === 'ENTER'
     ) {
       const [existingAtt] = await tx
@@ -842,6 +865,7 @@ export async function recordGeofenceEvent(params: {
           classification: 'Present',
           notes: `Auto punch-in on campus entry (${hhmm} IST).`,
         });
+        autoPunchInApplied = true;
       } else if (!existingAtt.morningTime) {
         await tx
           .update(attendanceRecords)
@@ -856,18 +880,21 @@ export async function recordGeofenceEvent(params: {
             updatedAt: new Date(),
           })
           .where(eq(attendanceRecords.id, existingAtt.id));
+        autoPunchInApplied = true;
       }
 
-      await emitNotification(tx, {
-        recipientUserIds: [params.user.id],
-        institutionId: instId,
-        department: params.user.department,
-        eventType: 'AUTO_PUNCH_IN',
-        title: 'Auto Punch-In Recorded',
-        message: `Campus entry detected at ${hhmm} IST. Attendance punch-in saved.`,
-        relatedEntityType: 'GEOFENCE_EVENT',
-        relatedEntityId: inserted.id,
-      });
+      if (autoPunchInApplied) {
+        await emitNotification(tx, {
+          recipientUserIds: [params.user.id],
+          institutionId: instId,
+          department: params.user.department,
+          eventType: 'AUTO_PUNCH_IN',
+          title: 'Auto Punch-In Recorded',
+          message: `Campus entry detected at ${hhmm} IST. Attendance punch-in saved.`,
+          relatedEntityType: 'GEOFENCE_EVENT',
+          relatedEntityId: inserted.id,
+        });
+      }
     } else if (status === 'PENDING_EXIT') {
       await emitNotification(tx, {
         recipientUserIds: [params.user.id],
@@ -879,7 +906,12 @@ export async function recordGeofenceEvent(params: {
         relatedEntityType: 'GEOFENCE_EVENT',
         relatedEntityId: inserted.id,
       });
-    } else if (status !== 'IGNORED_DUPLICATE' && status !== 'LOW_ACCURACY' && resolvedType === 'RE_ENTER') {
+    } else if (
+      status !== 'IGNORED_DUPLICATE' &&
+      status !== 'LOW_ACCURACY' &&
+      status !== 'OUTSIDE_GEOFENCE' &&
+      resolvedType === 'RE_ENTER'
+    ) {
       await emitNotification(tx, {
         recipientUserIds: [params.user.id],
         institutionId: instId,
@@ -909,13 +941,14 @@ export async function recordGeofenceEvent(params: {
       action: 'CREATE',
       summary: `Geofence ${resolvedType} (${status}) at ${hhmm} IST`,
       remarks: noteReason,
-      newState: { eventType: resolvedType, status, hhmm, distanceM, accuracyM: params.accuracyM },
+      newState: { eventType: resolvedType, status, hhmm, distanceM, accuracyM: params.accuracyM, autoPunchInApplied },
     });
 
     return {
       event: mapGeofenceEventDTO(inserted),
       summary,
       deduplicated: false,
+      autoPunchInApplied,
     };
   });
 }
@@ -953,7 +986,10 @@ export async function reconcileGeofenceEndOfDay(params: {
   await db.transaction(async (tx) => {
     for (const [userId, evList] of byUser.entries()) {
       const valid = evList.filter(
-        (e) => e.status !== 'IGNORED_DUPLICATE' && e.status !== 'LOW_ACCURACY',
+        (e) =>
+          e.status !== 'IGNORED_DUPLICATE' &&
+          e.status !== 'LOW_ACCURACY' &&
+          e.status !== 'OUTSIDE_GEOFENCE',
       );
       if (valid.length === 0) continue;
       const last = valid[valid.length - 1];

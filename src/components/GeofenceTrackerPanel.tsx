@@ -6,10 +6,19 @@ import {
   LocateFixed,
   LogIn,
   LogOut,
+  Pause,
+  Play,
   RefreshCw,
+  Settings,
   WifiOff,
 } from 'lucide-react';
 import { apiFetch } from '../lib/api.ts';
+import {
+  loadOfflineGeofenceQueue,
+  saveOfflineGeofenceQueue,
+  type AutoGeofenceMonitor,
+  type QueuedGeofenceEvent,
+} from '../hooks/useAutoGeofenceMonitor.ts';
 import type {
   CampusGeofenceConfigDTO,
   DailyPermissionSummaryDTO,
@@ -19,48 +28,48 @@ import { canManageGeofence, type UserRole } from '../shared/rbac.ts';
 import { formatMinutesAsHoursMinutes, getIstDateStr } from '../shared/ist.ts';
 import { Button, Card, SectionHeader } from './ui/Primitives.tsx';
 
-const OFFLINE_QUEUE_KEY = 'sv_attendease_offline_geofence_queue_v1';
-
-interface QueuedGeofenceEvent {
-  clientEventId: string;
-  eventType: 'ENTER' | 'EXIT' | 'RE_ENTER';
-  timestamp: string;
-  latitude: number | null;
-  longitude: number | null;
-  accuracyM: number | null;
-}
-
-function loadOfflineQueue(): QueuedGeofenceEvent[] {
-  try {
-    const raw = localStorage.getItem(OFFLINE_QUEUE_KEY);
-    return raw ? (JSON.parse(raw) as QueuedGeofenceEvent[]) : [];
-  } catch {
-    return [];
-  }
-}
-
-function saveOfflineQueue(items: QueuedGeofenceEvent[]) {
-  try {
-    localStorage.setItem(OFFLINE_QUEUE_KEY, JSON.stringify(items));
-  } catch {
-    // ignore quota errors
+function getMonitorStatusLabel(monitor?: AutoGeofenceMonitor): string {
+  if (!monitor) return 'Manual Check Only';
+  switch (monitor.status) {
+    case 'inside':
+      return 'Inside Campus';
+    case 'outside':
+      return 'Outside Campus';
+    case 'watching':
+      return 'Watching GPS…';
+    case 'low_accuracy':
+      return 'Low GPS Accuracy';
+    case 'paused':
+      return 'Paused by You';
+    case 'unconfigured':
+      return 'Not Configured';
+    case 'error':
+      return 'GPS Error';
+    default:
+      return 'Standby';
   }
 }
 
 export function GeofenceTrackerPanel({
   role,
+  monitor,
   onChanged,
   onToast,
+  onOpenSettings,
 }: {
   role: UserRole;
+  monitor?: AutoGeofenceMonitor;
   onChanged?: () => void;
   onToast?: (msg: string, tone?: 'success' | 'error' | 'info') => void;
+  onOpenSettings?: () => void;
 }) {
   const [date, setDate] = useState(getIstDateStr());
   const [config, setConfig] = useState<CampusGeofenceConfigDTO | null>(null);
   const [summary, setSummary] = useState<DailyPermissionSummaryDTO | null>(null);
   const [events, setEvents] = useState<GeofenceEventDTO[]>([]);
-  const [offlineQueue, setOfflineQueue] = useState<QueuedGeofenceEvent[]>(() => loadOfflineQueue());
+  const [offlineQueue, setOfflineQueue] = useState<QueuedGeofenceEvent[]>(() =>
+    loadOfflineGeofenceQueue(),
+  );
   const [busy, setBusy] = useState(false);
   const [syncing, setSyncing] = useState(false);
   const [gpsStatus, setGpsStatus] = useState<string>('Ready');
@@ -81,11 +90,18 @@ export function GeofenceTrackerPanel({
   }, [date, onToast]);
 
   useEffect(() => {
-    loadData();
+    void loadData();
   }, [loadData]);
 
+  // Reload table whenever live auto-monitor records a transition
+  useEffect(() => {
+    if (monitor?.lastAction) {
+      void loadData();
+    }
+  }, [monitor?.lastAction, loadData]);
+
   const syncOfflineQueue = useCallback(async () => {
-    const q = loadOfflineQueue();
+    const q = loadOfflineGeofenceQueue();
     if (q.length === 0 || !navigator.onLine) return;
     setSyncing(true);
     try {
@@ -96,21 +112,22 @@ export function GeofenceTrackerPanel({
           body: JSON.stringify({ events: q }),
         },
       );
-      saveOfflineQueue([]);
+      saveOfflineGeofenceQueue([]);
       setOfflineQueue([]);
       onToast?.(`Synced ${res.syncedCount} queued geofence event(s).`, 'success');
       await loadData();
+      await monitor?.refreshState();
       onChanged?.();
     } catch {
       // keep queued for retry
     } finally {
       setSyncing(false);
     }
-  }, [loadData, onChanged, onToast]);
+  }, [loadData, monitor, onChanged, onToast]);
 
   useEffect(() => {
     const onOnline = () => {
-      syncOfflineQueue();
+      void syncOfflineQueue();
     };
     window.addEventListener('online', onOnline);
     return () => window.removeEventListener('online', onOnline);
@@ -141,7 +158,7 @@ export function GeofenceTrackerPanel({
           setGpsStatus(`Location unavailable: ${err.message}`);
           resolve({ latitude: null, longitude: null, accuracyM: null });
         },
-        { enableHighAccuracy: true, timeout: 10000, maximumAge: 5000 },
+        { enableHighAccuracy: true, timeout: 15000, maximumAge: 5000 },
       );
     });
 
@@ -154,31 +171,44 @@ export function GeofenceTrackerPanel({
         clientEventId,
         eventType,
         timestamp: new Date().toISOString(),
+        source: 'MANUAL',
         ...coords,
       };
 
       if (!navigator.onLine) {
-        const next = [...loadOfflineQueue(), payload];
-        saveOfflineQueue(next);
+        const next = [...loadOfflineGeofenceQueue(), payload];
+        saveOfflineGeofenceQueue(next);
         setOfflineQueue(next);
         onToast?.('Offline: event queued and will sync automatically when online.', 'info');
         return;
       }
 
-      const res = await apiFetch<{ event: GeofenceEventDTO; summary: DailyPermissionSummaryDTO }>(
-        '/api/geofence/events',
-        { method: 'POST', body: JSON.stringify(payload) },
-      );
+      const res = await apiFetch<{
+        event: GeofenceEventDTO;
+        summary: DailyPermissionSummaryDTO;
+        autoPunchInApplied?: boolean;
+      }>('/api/geofence/events', {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      });
       setSummary(res.summary);
       await loadData();
+      await monitor?.refreshState();
       onChanged?.();
+
+      const rejected =
+        res.event.status === 'LOW_ACCURACY' || res.event.status === 'OUTSIDE_GEOFENCE';
       onToast?.(
         res.event.status === 'IGNORED_DUPLICATE'
           ? res.event.reason || 'Duplicate event ignored.'
           : res.event.status === 'LOW_ACCURACY'
             ? res.event.reason || 'GPS accuracy too low.'
-            : `${res.event.eventType} recorded at ${res.event.eventTimeIst} IST.`,
-        res.event.status === 'LOW_ACCURACY' ? 'error' : 'success',
+            : res.event.status === 'OUTSIDE_GEOFENCE'
+              ? res.event.reason || 'Outside campus geofence boundary.'
+              : res.event.eventType === 'ENTER' && res.autoPunchInApplied
+                ? `Campus entry recorded & attendance punched in at ${res.event.eventTimeIst} IST.`
+                : `${res.event.eventType.replace('_', ' ')} recorded at ${res.event.eventTimeIst} IST.`,
+        rejected ? 'error' : 'success',
       );
     } catch (err) {
       onToast?.((err as Error).message, 'error');
@@ -196,6 +226,7 @@ export function GeofenceTrackerPanel({
       });
       onToast?.(`EOD reconciliation completed (${res.reconciledUsers} user(s) finalized).`, 'success');
       await loadData();
+      await monitor?.refreshState();
       onChanged?.();
     } catch (err) {
       onToast?.((err as Error).message, 'error');
@@ -204,11 +235,18 @@ export function GeofenceTrackerPanel({
     }
   };
 
+  const effectiveConfig = config ?? monitor?.config ?? null;
+  const isGeofenceConfigured = Boolean(
+    effectiveConfig?.geofenceEnabled &&
+      effectiveConfig.campusLatitude !== null &&
+      effectiveConfig.campusLongitude !== null,
+  );
+
   return (
     <Card className="p-4 sm:p-5 space-y-4">
       <SectionHeader
-        title="Campus Geofence & Entry/Exit Log"
-        description="Tracks campus entry (auto punch-in), pending exits without premature punch-out, re-entries, and 11:59 PM IST end-of-day reconciliation."
+        title="Campus Geofence & Auto-Attendance"
+        description="Automatically marks morning punch-in on campus entry while the app is open, logs pending exits, records re-entries, and supports 11:59 PM IST end-of-day reconciliation."
         actions={
           <input
             type="date"
@@ -219,12 +257,83 @@ export function GeofenceTrackerPanel({
         }
       />
 
+      {!isGeofenceConfigured && (
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-rose-200 bg-rose-50/80 p-3 text-xs text-rose-800 dark:border-rose-900 dark:bg-rose-950/30 dark:text-rose-200">
+          <div className="flex items-start gap-2 min-w-0">
+            <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
+            <span>
+              <strong>Automatic geofence attendance is inactive.</strong>{' '}
+              {canManageGeofence(role)
+                ? 'Enable GPS geofence and set your campus latitude & longitude in Settings to turn on auto punch-in.'
+                : 'Your Master or Sub Master needs to set campus coordinates and enable GPS geofencing in Settings.'}
+            </span>
+          </div>
+          {canManageGeofence(role) && onOpenSettings && (
+            <Button size="sm" variant="secondary" onClick={onOpenSettings}>
+              <Settings className="mr-1.5 h-3.5 w-3.5" /> Configure in Settings
+            </Button>
+          )}
+        </div>
+      )}
+
+      {isGeofenceConfigured && monitor && (
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-slate-200 bg-slate-50/80 px-3.5 py-2.5 text-xs dark:border-slate-800 dark:bg-slate-900/50">
+          <div className="flex flex-wrap items-center gap-x-3 gap-y-1 min-w-0">
+            <span
+              className={`inline-flex items-center gap-1.5 font-semibold ${
+                monitor.status === 'inside'
+                  ? 'text-emerald-700 dark:text-emerald-400'
+                  : monitor.status === 'outside'
+                    ? 'text-slate-700 dark:text-slate-200'
+                    : monitor.status === 'low_accuracy' || monitor.status === 'error'
+                      ? 'text-amber-700 dark:text-amber-400'
+                      : 'text-blue-700 dark:text-blue-400'
+              }`}
+            >
+              <LocateFixed className="h-3.5 w-3.5" />
+              Auto-Tracking: {getMonitorStatusLabel(monitor)}
+            </span>
+            {monitor.distanceM !== null && (
+              <span className="text-slate-500 tabular-nums dark:text-slate-400">
+                {monitor.distanceM}m from {effectiveConfig?.campusName || 'campus'}
+                {monitor.accuracyM !== null ? ` (±${monitor.accuracyM}m)` : ''}
+              </span>
+            )}
+            {monitor.lastError && (
+              <span className="text-amber-700 dark:text-amber-400">{monitor.lastError}</span>
+            )}
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            <Button size="sm" variant="outline" onClick={monitor.checkNow} disabled={!monitor.autoEnabled}>
+              <RefreshCw className="mr-1.5 h-3.5 w-3.5" /> Check GPS Now
+            </Button>
+            <Button
+              size="sm"
+              variant="secondary"
+              onClick={() => monitor.setAutoEnabled(!monitor.autoEnabled)}
+            >
+              {monitor.autoEnabled ? (
+                <>
+                  <Pause className="mr-1.5 h-3.5 w-3.5" /> Pause Auto
+                </>
+              ) : (
+                <>
+                  <Play className="mr-1.5 h-3.5 w-3.5" /> Resume Auto
+                </>
+              )}
+            </Button>
+          </div>
+        </div>
+      )}
+
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
         <div className="rounded-lg border border-slate-200 p-3 dark:border-slate-800">
           <div className="text-[11px] font-medium text-slate-500">Geofence Status</div>
           <div className="mt-1 flex items-center gap-1.5 text-sm font-semibold text-slate-800 dark:text-slate-100">
             <LocateFixed className="h-4 w-4 text-blue-600" />
-            {config?.geofenceEnabled ? `Active (${config.geofenceRadiusMeters}m)` : 'Open / Optional'}
+            {isGeofenceConfigured
+              ? `Active (${effectiveConfig?.geofenceRadiusMeters}m)`
+              : 'Disabled / Unset'}
           </div>
           <div className="mt-0.5 text-[11px] text-slate-400">{gpsStatus}</div>
         </div>
@@ -234,9 +343,7 @@ export function GeofenceTrackerPanel({
           <div className="mt-1 text-sm font-semibold text-slate-800 dark:text-slate-100">
             {formatMinutesAsHoursMinutes(summary?.ordinaryConsumedMinutes ?? 0)} / 2h
           </div>
-          <div className="mt-0.5 text-[11px] text-slate-400">
-            Window: 08:15–15:25
-          </div>
+          <div className="mt-0.5 text-[11px] text-slate-400">Window: 08:15–15:25</div>
         </div>
 
         <div className="rounded-lg border border-slate-200 p-3 dark:border-slate-800">
@@ -275,7 +382,7 @@ export function GeofenceTrackerPanel({
               type="button"
               onClick={syncOfflineQueue}
               disabled={syncing}
-              className="mt-0.5 inline-flex items-center gap-1 text-[11px] font-medium text-blue-600"
+              className="mt-0.5 inline-flex items-center gap-1 text-[11px] font-medium text-blue-600 cursor-pointer"
             >
               <WifiOff className="h-3 w-3" /> {offlineQueue.length} queued — Sync now
             </button>
@@ -322,8 +429,8 @@ export function GeofenceTrackerPanel({
               events.map((ev) => (
                 <tr key={ev.id}>
                   <td className="px-3 py-2 font-medium tabular-nums">{ev.eventTimeIst}</td>
-                  <td className="px-3 py-2 font-semibold">{ev.eventType.replace('_', ' ')}</td>
-                  <td className="px-3 py-2">{ev.status.replace('_', ' ')}</td>
+                  <td className="px-3 py-2 font-semibold">{ev.eventType.replace(/_/g, ' ')}</td>
+                  <td className="px-3 py-2">{ev.status.replace(/_/g, ' ')}</td>
                   <td className="px-3 py-2 tabular-nums">
                     {ev.distanceM !== null ? `${ev.distanceM}m` : '—'}
                     {ev.accuracyM !== null ? ` (±${Math.round(ev.accuracyM)}m)` : ''}
@@ -341,10 +448,11 @@ export function GeofenceTrackerPanel({
       <div className="flex items-start gap-2 rounded-lg border border-amber-200 bg-amber-50/70 p-3 text-xs text-amber-800 dark:border-amber-900 dark:bg-amber-950/30 dark:text-amber-200">
         <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
         <p>
-          <strong>Web/PWA Background Tracking Note:</strong> Standard mobile browsers pause GPS updates
-          when the screen is locked or the tab is backgrounded. Keep SV AttendEase open during campus
-          entry/exit for automatic tracking, or use the offline-queued buttons above. Always-on
-          background geofencing requires a native Android/iOS foreground location service.
+          <strong>Web/PWA Background Tracking Note:</strong> Automatic entry/exit tracking runs
+          live across the app whenever SV AttendEase is open or brought back to the foreground.
+          Mobile browsers pause GPS updates when the screen is locked or the app is completely
+          closed; always-on background geofencing requires a native Android/iOS foreground location
+          service.
         </p>
       </div>
     </Card>

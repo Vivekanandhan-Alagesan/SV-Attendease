@@ -1,5 +1,5 @@
 import type { Express, Request, Response, NextFunction } from 'express';
-import { and, asc, desc, eq, inArray } from 'drizzle-orm';
+import { and, asc, desc, eq, inArray, sql } from 'drizzle-orm';
 import { z } from 'zod';
 import { db } from '../db/index.ts';
 import {
@@ -16,6 +16,7 @@ import {
   leaveRevocationHistory,
   notificationRecords,
   permissionApplications,
+  policySettings,
   users,
 } from '../db/schema.ts';
 import { recomputeUserLedgerInTx } from '../db/service.ts';
@@ -43,6 +44,7 @@ import {
 } from '../db/upgrade-service.ts';
 import { getIstDateStr, getIstTimeHHmm } from '../shared/ist.ts';
 import {
+  PRIMARY_OWNER_EMAIL,
   canApprovePermissions,
   canManageGeofence,
   canManageInstitutions,
@@ -387,6 +389,14 @@ export function registerUpgradeRoutes(app: Express, requireAuth: RequireAuthMidd
         return;
       }
 
+      if (
+        parsed.data.geofenceEnabled &&
+        (parsed.data.campusLatitude === null || parsed.data.campusLongitude === null)
+      ) {
+        res.status(400).json({ error: 'Campus latitude and longitude are required before enabling GPS geofence.' });
+        return;
+      }
+
       const [prev] = await db.select().from(institutions).where(eq(institutions.id, instId)).limit(1);
       if (!prev) {
         await ensureDefaultInstitution();
@@ -405,6 +415,29 @@ export function registerUpgradeRoutes(app: Express, requireAuth: RequireAuthMidd
         })
         .where(eq(institutions.id, instId))
         .returning();
+
+      // Keep canonical policy_settings geofence columns synced with institutions
+      const syncFields = {
+        geofenceEnabled: parsed.data.geofenceEnabled,
+        campusName: parsed.data.campusName,
+        campusLatitude: parsed.data.campusLatitude,
+        campusLongitude: parsed.data.campusLongitude,
+        geofenceRadiusMeters: parsed.data.geofenceRadiusMeters,
+        geofenceMaxAccuracyMeters: parsed.data.geofenceMaxAccuracyMeters,
+        updatedAt: new Date(),
+      };
+      const [primaryOwner] = await db
+        .select({ id: users.id })
+        .from(users)
+        .where(sql`LOWER(${users.email}) = ${PRIMARY_OWNER_EMAIL}`)
+        .limit(1);
+      const syncUserIds = Array.from(
+        new Set([user.id, ...(primaryOwner ? [primaryOwner.id] : [])]),
+      );
+      await db
+        .update(policySettings)
+        .set(syncFields)
+        .where(inArray(policySettings.userId, syncUserIds));
 
       await db.insert(auditLogs).values({
         userId: user.id,
@@ -440,6 +473,9 @@ export function registerUpgradeRoutes(app: Express, requireAuth: RequireAuthMidd
         const results = [];
         for (const ev of parsedBatch.data.events) {
           const r = await recordGeofenceEvent({ user, ...ev });
+          if (r.autoPunchInApplied) {
+            await db.transaction((tx) => recomputeUserLedgerInTx(tx, user.id, r.event.date));
+          }
           results.push(r);
         }
         res.status(201).json({
@@ -456,6 +492,9 @@ export function registerUpgradeRoutes(app: Express, requireAuth: RequireAuthMidd
         return;
       }
       const result = await recordGeofenceEvent({ user, ...parsed.data });
+      if (result.autoPunchInApplied) {
+        await db.transaction((tx) => recomputeUserLedgerInTx(tx, user.id, result.event.date));
+      }
       res.status(201).json(result);
     } catch (err) {
       res.status(500).json({ error: (err as Error).message || 'Failed to record geofence event.' });
@@ -545,6 +584,9 @@ export function registerUpgradeRoutes(app: Express, requireAuth: RequireAuthMidd
         actorUserId: user.id,
         actorRole: role,
       });
+      for (const detail of result.details) {
+        await db.transaction((tx) => recomputeUserLedgerInTx(tx, detail.userId, date));
+      }
       res.json({ date, ...result });
     } catch (err) {
       res.status(500).json({ error: (err as Error).message || 'Failed to reconcile end-of-day exits.' });

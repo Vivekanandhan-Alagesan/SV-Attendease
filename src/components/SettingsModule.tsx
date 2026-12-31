@@ -277,8 +277,8 @@ export function SettingsView({
               </div>
               <p className="text-xs text-slate-500 dark:text-slate-400">
                 {isOwner
-                  ? 'Require teammates to punch in and out with live GPS inside your campus boundary. Verified on the server.'
-                  : 'Managed by the team owner. Applied uniformly to all morning and evening attendance punches.'}
+                  ? 'Require live GPS inside your campus boundary and automatically mark punch-in, exits, and re-entries while the app is open. Synced across your institution.'
+                  : 'Managed by Master or Sub Master. Applied uniformly to automatic entry detection and manual attendance punches.'}
               </p>
             </div>
             {isOwner && (

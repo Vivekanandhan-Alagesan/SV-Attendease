@@ -58,6 +58,7 @@ import { TeamDashboardView } from './components/TeamDashboardView';
 import { StaffDirectoryView } from './components/StaffDirectoryView';
 import { NotificationsBell } from './components/NotificationsBell';
 import { GeofenceTrackerPanel } from './components/GeofenceTrackerPanel';
+import { useAutoGeofenceMonitor } from './hooks/useAutoGeofenceMonitor';
 import { PermissionModule } from './components/PermissionModule';
 import { LeaveApprovalModule } from './components/LeaveApprovalModule';
 import { AdminPlatformModule } from './components/AdminPlatformModule';
@@ -199,6 +200,21 @@ export default function App() {
     });
     return () => unsub();
   }, [loadWorkspace]);
+
+  const handleGeofenceToast = useCallback((msg: string, tone?: 'success' | 'error' | 'info') => {
+    if (tone === 'error') toast.error(msg);
+    else if (tone === 'info') toast.info(msg);
+    else toast.success(msg);
+  }, []);
+
+  const geofenceMonitor = useAutoGeofenceMonitor({
+    active: Boolean(data),
+    settingsGeofence: data?.settings ?? null,
+    onEventRecorded: () => {
+      void loadWorkspace();
+    },
+    onToast: handleGeofenceToast,
+  });
 
   const handleSignIn = async () => {
     setAuthError(null);
@@ -751,10 +767,10 @@ export default function App() {
                   />
                   <GeofenceTrackerPanel
                     role={data.user.role}
+                    monitor={geofenceMonitor}
                     onChanged={loadWorkspace}
-                    onToast={(msg, tone) =>
-                      tone === 'error' ? toast.error(msg) : toast.success(msg)
-                    }
+                    onOpenSettings={() => setActiveModule('settings')}
+                    onToast={handleGeofenceToast}
                   />
                 </div>
               )}

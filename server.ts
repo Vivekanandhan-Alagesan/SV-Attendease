@@ -15,6 +15,7 @@ import {
   departments,
   designations,
   holidayCalendar,
+  institutions,
   leaveApplications,
   odApplications,
   policySettings,
@@ -1814,17 +1815,10 @@ app.put('/api/settings', requireAuth, async (req: AuthRequest, res: Response) =>
         })
         .returning();
 
-      if (isMaster) {
-        // Propagate canonical institution name globally across all accounts & policy settings
-        await tx
-          .update(users)
-          .set({ institutionName: effectiveInstitutionName, updatedAt: new Date() });
-        await tx
-          .update(policySettings)
-          .set({ institutionName: effectiveInstitutionName, updatedAt: new Date() });
-
-        // Keep canonical campus geofence synced on the primary owner's settings when any Master edits it
-        if (Object.keys(geofenceUpdate).length > 0 && !isPrimaryOwnerEmail(user.email)) {
+      // Keep canonical campus geofence synced on primary owner's policy_settings AND institutions table
+      // whenever any Master or Sub Master updates geofence settings.
+      if (Object.keys(geofenceUpdate).length > 0) {
+        if (!isPrimaryOwnerEmail(user.email)) {
           const [primaryOwner] = await tx
             .select({ id: users.id })
             .from(users)
@@ -1837,6 +1831,21 @@ app.put('/api/settings', requireAuth, async (req: AuthRequest, res: Response) =>
               .where(eq(policySettings.userId, primaryOwner.id));
           }
         }
+        const instId = await resolveInstitutionId(user.institutionId);
+        await tx
+          .update(institutions)
+          .set({ ...geofenceUpdate, updatedAt: new Date() })
+          .where(eq(institutions.id, instId));
+      }
+
+      if (isMaster) {
+        // Propagate canonical institution name globally across all accounts & policy settings
+        await tx
+          .update(users)
+          .set({ institutionName: effectiveInstitutionName, updatedAt: new Date() });
+        await tx
+          .update(policySettings)
+          .set({ institutionName: effectiveInstitutionName, updatedAt: new Date() });
 
         let masterContactUpdate: { mobileNumber?: string; officialEmail?: string; personalEmail?: string } = {};
         if (rawMobile !== undefined) {
